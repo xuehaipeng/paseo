@@ -13,7 +13,7 @@ import { useHostRuntimeClient, useHostRuntimeIsConnected } from "@/runtime/host-
 import { useSessionStore } from "@/stores/session-store";
 import { useAppVisible } from "@/hooks/use-app-visible";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
-import { useNavigateToImportedAgent } from "@/hooks/use-import-session";
+import { navigateToAgent } from "@/utils/navigate-to-agent";
 import { useTimeAgo } from "@/hooks/use-time-ago";
 import { buildProviderCommand } from "@/utils/provider-command-templates";
 import { AdaptiveModalSheet } from "@/components/adaptive-modal-sheet";
@@ -82,7 +82,6 @@ function RecentSessions({ serverId, cwd, workspaceId, onCreated }: RecentProps) 
   const { t } = useTranslation();
   const client = useHostRuntimeClient(serverId);
   const visible = useAppVisible();
-  const navigate = useNavigateToImportedAgent(serverId);
   const cache = useQueryClient();
   const [expanded, setExpanded] = useState(false);
   const [search, setSearch] = useState("");
@@ -120,11 +119,16 @@ function RecentSessions({ serverId, cwd, workspaceId, onCreated }: RecentProps) 
         ...(workspaceId ? { workspaceId } : { newWorkspace: true }),
       });
     },
-    onSuccess: async (agent) => {
+    onSuccess: (agent) => {
       void cache.invalidateQueries({ queryKey: ["claude-sessions", serverId] });
       setExpanded(false);
-      if (onCreated) onCreated(agent);
-      else await navigate(agent);
+      // Another client can bind the session while this picker is open. Only
+      // replace the draft when the daemon placed the agent in this workspace.
+      if (onCreated && agent.workspaceId === workspaceId) {
+        onCreated(agent);
+        return;
+      }
+      navigateToAgent({ serverId, agentId: agent.id, workspaceId: agent.workspaceId, asTab: true });
     },
   });
   const { reset } = open;
