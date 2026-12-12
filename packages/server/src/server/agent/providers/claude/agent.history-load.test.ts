@@ -117,6 +117,63 @@ describe("ClaudeAgentSession persisted history load", () => {
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
+  test("uses the saved Claude metadata for large transcripts and invalidates cached results", async () => {
+    vi.stubEnv("HOME", tempRoot);
+    vi.stubEnv("XDG_CONFIG_HOME", tempRoot);
+    vi.stubEnv("APPDATA", tempRoot);
+    const project = claudeProjectDirSync(cwd, { configDir });
+    mkdirSync(project, { recursive: true });
+    const sessionId = "00000000-aaaa-4000-8000-000000000007";
+    const file = path.join(project, sessionId + ".jsonl");
+    const user = (content: string) =>
+      JSON.stringify({ type: "user", sessionId, cwd, message: { content } });
+    const filler = JSON.stringify({
+      type: "assistant",
+      message: { content: "x".repeat(1024 * 1024) },
+    });
+    const save = (title: string) =>
+      [
+        user("first prompt"),
+        filler,
+        user("Saffron 🐢"),
+        JSON.stringify({ type: "last-prompt", sessionId, lastPrompt: "Stale summary" }),
+        JSON.stringify({ type: "custom-title", sessionId, customTitle: title }),
+      ].join("\n");
+    writeFileSync(file, save("Blue"));
+    const client = new ClaudeAgentClient({ logger: pino({ level: "silent" }) });
+    const list = (query: string) =>
+      client.listImportableSessions({ sharedClaude: true, cwd, query });
+    const streams = vi.spyOn(fs, "createReadStream");
+    expect(await list("SAFFRON")).toEqual([
+      expect.objectContaining({
+        title: "Blue",
+        firstPromptPreview: "first prompt",
+        lastPromptPreview: "Saffron 🐢",
+      }),
+    ]);
+    expect(streams).not.toHaveBeenCalled();
+    const original = fs.statSync(file);
+    writeFileSync(file, save("Gold"));
+    fs.utimesSync(file, original.atime, original.mtime);
+    expect(await list("Blue")).toEqual([]);
+    expect(await list("00000000-AAAA")).toEqual([expect.objectContaining({ title: "Gold" })]);
+
+    // An incomplete footer must not hide a rename or a prompt deep in the transcript.
+    writeFileSync(
+      file,
+      [
+        user("First"),
+        filler,
+        JSON.stringify({ type: "custom-title", customTitle: "Middle" }),
+        user("Different"),
+        filler,
+      ].join("\n"),
+    );
+    expect(await list("different")).toEqual([expect.objectContaining({ title: "Middle" })]);
+    fs.unlinkSync(file);
+    expect(await list("different")).toEqual([]);
+  });
+
   test("lists a relocated Desktop fork only in its active worktree, even without a project directory", async () => {
     vi.stubEnv("HOME", tempRoot);
     vi.stubEnv("XDG_CONFIG_HOME", tempRoot);
@@ -140,6 +197,7 @@ describe("ClaudeAgentSession persisted history load", () => {
     const parent = { sessionId: "local_parent", cliSessionId: parentId, cwd };
     const fork = {
       sessionId: "local_fork",
+      startedFromEnvironmentId: "design",
       cliSessionId: forkId,
       cwd: worktree,
       worktreePath: worktree,
@@ -184,6 +242,44 @@ describe("ClaudeAgentSession persisted history load", () => {
     );
     fs.utimesSync(preferred, 2, 2);
     expect((await list(worktree))[0]?.title).toBe("Active fork");
+    const search = (query: string) =>
+      client.listImportableSessions({ sharedClaude: true, cwd: worktree, query });
+    expect(await search("design")).toEqual([]);
+    writeFileSync(
+      path.join(desktop, "Claude", "ccd-session-presets.json"),
+      JSON.stringify({
+        byAccount: {
+          active: {
+            presets: [
+              {
+                id: "design",
+                name: "Design environment",
+                target: { kind: "local", cwd: worktree },
+              },
+            ],
+          },
+        },
+      }),
+    );
+    expect(await search("DESIGN")).toEqual([expected]);
+    const profile = path.join(configDir, ".claude.json");
+    const active = fs.readFileSync(profile);
+    const switchProfile = () => {
+      writeFileSync(
+        profile,
+        JSON.stringify({ oauthAccount: { accountUuid: "other", organizationUuid: "org" } }),
+      );
+      return true;
+    };
+    await expect(
+      client.listImportableSessions({
+        sharedClaude: true,
+        cwd: worktree,
+        includeSession: switchProfile,
+      }),
+    ).rejects.toThrow(/profile changed/);
+    expect(await list(worktree)).toEqual([]);
+    writeFileSync(profile, active);
     const all = await client.listImportableSessions({ sharedClaude: true });
     expect(all.filter((row) => row.providerHandleId === forkId)).toEqual([
       expect.objectContaining({ title: "Active fork", cwd: worktree }),

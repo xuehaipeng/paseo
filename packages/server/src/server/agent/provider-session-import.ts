@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import { sanitizeAgentMetrics } from "./agent-metrics.js";
 import type {
   AgentClient,
@@ -7,10 +8,28 @@ import type {
   AgentSessionConfig,
   AgentStreamEvent,
   ImportedProviderSession,
+  ImportableProviderSession,
   ImportedTimelineEntry,
   ImportProviderSessionContext,
   ImportProviderSessionInput,
 } from "./agent-sdk-types.js";
+
+export function matchesImportableSessionQuery(
+  session: ImportableProviderSession,
+  rawQuery: string | undefined,
+  sharedClaude = false,
+): boolean {
+  const query = rawQuery?.trim().toLowerCase();
+  if (!query) return true;
+  const cwdBasename = basename(session.cwd.replaceAll("\\", "/"));
+  return [
+    session.title,
+    session.firstPromptPreview,
+    session.lastPromptPreview,
+    cwdBasename,
+    ...(sharedClaude ? [session.environmentName, session.providerHandleId] : []),
+  ].some((value) => value?.toLowerCase().includes(query));
+}
 
 export async function importSessionFromPersistence(input: {
   provider: AgentProvider;

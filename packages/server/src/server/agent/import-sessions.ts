@@ -1,13 +1,13 @@
 import type { z } from "zod";
 import type { Logger } from "pino";
 import type { ProviderSnapshotManager } from "./provider-snapshot-manager.js";
-import type {
-  AgentManager,
-  ManagedAgent,
-  ManagedImportableProviderSession,
-} from "./agent-manager.js";
+import type { AgentManager, ManagedAgent } from "./agent-manager.js";
 import type { AgentStorage, StoredAgentRecord } from "./agent-storage.js";
-import type { AgentPersistenceHandle, AgentProvider } from "./agent-sdk-types.js";
+import type {
+  AgentPersistenceHandle,
+  AgentProvider,
+  ImportableProviderSession,
+} from "./agent-sdk-types.js";
 import { ensureAgentLoaded, type AgentLoaderManager } from "./agent-loading.js";
 import { unarchiveAgentState } from "./agent-prompt.js";
 import { toRecentProviderSessionDescriptorPayload } from "./agent-projections.js";
@@ -144,37 +144,37 @@ export async function listImportableProviderSessions(
   );
   const importedHandles = importedSessions.handles;
   const query = normalizeImportSessionQuery(request.query);
-  const listingLimit = query ? IMPORT_SESSION_SEARCH_SCAN_LIMIT : limit + importedSessions.count;
+  const matchesRequestCwd = request.cwd ? createRealpathAwarePathMatcher(request.cwd) : null;
+  let filteredAlreadyImportedCount = 0;
+  function includeSession(provider: AgentProvider, session: ImportableProviderSession) {
+    if (matchesRequestCwd && !matchesRequestCwd(session.cwd)) return false;
+    if (sinceTimestamp !== null && session.lastActivityAt.getTime() < sinceTimestamp) return false;
+    if (isMetadataGenerationSession(session)) return false;
+    if (importedHandles.has(toProviderSessionHandleKey(provider, session.providerHandleId))) {
+      filteredAlreadyImportedCount += 1;
+      return false;
+    }
+    return true;
+  }
 
   const listing = await agentManager.listImportableSessions({
-    limit: listingLimit,
-    ...(request.sharedClaude ? { sharedClaude: true } : {}),
+    ...(request.sharedClaude
+      ? {
+          sharedClaude: true,
+          limit,
+          includeSession: (session) => includeSession("claude", session),
+        }
+      : {
+          limit: query ? IMPORT_SESSION_SEARCH_SCAN_LIMIT : limit + importedSessions.count,
+          ...(query ? { scanLimit: IMPORT_SESSION_SEARCH_SCAN_LIMIT } : {}),
+        }),
     ...(query ? { query } : {}),
-    ...(query ? { scanLimit: IMPORT_SESSION_SEARCH_SCAN_LIMIT } : {}),
     providerFilter,
     cwd: request.cwd,
   });
-  let filteredAlreadyImportedCount = 0;
-  const candidates: ManagedImportableProviderSession[] = [];
-  const matchesRequestCwd = request.cwd ? createRealpathAwarePathMatcher(request.cwd) : null;
-  for (const session of listing.sessions) {
-    if (matchesRequestCwd && !matchesRequestCwd(session.cwd)) {
-      continue;
-    }
-    if (sinceTimestamp !== null && session.lastActivityAt.getTime() < sinceTimestamp) {
-      continue;
-    }
-    if (isMetadataGenerationSession(session)) {
-      continue;
-    }
-    if (
-      importedHandles.has(toProviderSessionHandleKey(session.provider, session.providerHandleId))
-    ) {
-      filteredAlreadyImportedCount += 1;
-      continue;
-    }
-    candidates.push(session);
-  }
+  const candidates = listing.sessions.filter((session) =>
+    includeSession(session.provider, session),
+  );
 
   const entries = candidates
     .sort((a, b) => b.lastActivityAt.getTime() - a.lastActivityAt.getTime())

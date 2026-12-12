@@ -244,7 +244,12 @@ export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktop
     }
     return ids;
   }
-  return { lookup, scope, profile, sessionIdsForDirectory };
+  async function assertCurrentProfile() {
+    if ((await readClaudeProfile(env)).scope !== scope) {
+      throw new Error("The active Claude profile changed during discovery. Search again.");
+    }
+  }
+  return { lookup, scope, profile, sessionIdsForDirectory, assertCurrentProfile };
 }
 
 type TailRow = z.infer<typeof messageSchema>;
