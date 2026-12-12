@@ -446,6 +446,74 @@ describe("ClaudeAgentSession persisted subagent replay", () => {
     });
   });
 
+  test("replays only delivered cross-session bodies without native addresses or instructions", async () => {
+    const origin = {
+      kind: "peer",
+      from: "uds:/private/socket",
+      verifiedPeerPid: 918273,
+      verifiedLocal: true,
+      body: "Please review",
+    };
+    writeParentSession([
+      JSON.stringify({
+        type: "user",
+        uuid: "turn",
+        isMeta: true,
+        origin,
+        message: { role: "user", content: "private envelope" },
+      }),
+      JSON.stringify({
+        type: "attachment",
+        uuid: "queued",
+        attachment: {
+          type: "queued_command",
+          isMeta: true,
+          source_uuid: "delivery",
+          origin: { ...origin, name: "reviewer", body: "One more thing" },
+        },
+      }),
+    ]);
+    const items = (await replayEvents()).flatMap((e) => (e.type === "timeline" ? [e.item] : []));
+    expect(items).toMatchObject([
+      {
+        type: "tool_call",
+        name: "agent_message",
+        callId: "claude-session-peer:turn",
+        detail: { label: "Claude Code", text: "Please review" },
+      },
+      {
+        type: "tool_call",
+        name: "agent_message",
+        callId: "claude-peer:delivery",
+        detail: { label: "reviewer", text: "One more thing" },
+      },
+    ]);
+    expect(JSON.stringify(items)).not.toMatch(/private|918273/);
+  });
+
+  test("attributes recorded in-process teammate results and preserves a human quote", async () => {
+    const content =
+      'Another Claude session sent a message:\n<teammate-message teammate_id="reviewer" color="blue">\n' +
+      JSON.stringify({ type: "idle_notification", from: "reviewer", result: "Looks good" }) +
+      "\n</teammate-message>\n\nPrivate instructions";
+    const base = { type: "user", message: { role: "user", content } };
+    writeParentSession([
+      JSON.stringify({ ...base, uuid: "human", origin: { kind: "human" }, promptSource: "typed" }),
+      JSON.stringify({ ...base, uuid: "result", rowSource: "recorded" }),
+    ]);
+    const items = (await replayEvents()).flatMap((e) => (e.type === "timeline" ? [e.item] : []));
+    expect(items).toMatchObject([
+      { type: "user_message", messageId: "human", text: content },
+      {
+        type: "tool_call",
+        name: "agent_message",
+        callId: "claude-session-peer:result",
+        detail: { label: "reviewer", text: "Looks good" },
+      },
+    ]);
+    expect(JSON.stringify(items[1])).not.toContain("Private instructions");
+  });
+
   test("keeps quoted peer messages as prompts and ignores unverified delivery metadata", async () => {
     const quoted = '<agent-message from="reviewer">Check again</agent-message>';
     const user = { type: "user", message: { role: "user", content: quoted } };

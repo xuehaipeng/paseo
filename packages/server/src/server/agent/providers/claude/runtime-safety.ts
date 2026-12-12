@@ -12,6 +12,7 @@ export class ClaudeRuntimeSafety {
   // has neither been sent a prompt nor reported init (a resumed chat that only answered
   // control requests) owns no background work.
   private turnSeen = false;
+  private busy = false;
   /** Whether this process ever announced a turn of its own via system/init. */
   private initSeen = false;
   private liveTasks: readonly ClaudeBackgroundTask[] = [];
@@ -29,6 +30,7 @@ export class ClaudeRuntimeSafety {
   private oneShotWakeups = 0;
 
   reset(): void {
+    this.busy = false;
     this.sessionCrons = 0;
     this.oneShotWakeups = 0;
     this.sessionCronsUnknown = false;
@@ -85,6 +87,9 @@ export class ClaudeRuntimeSafety {
   /** Returns a full replacement only when the visible inventory changes. */
   observe(message: SDKMessage): AgentBackgroundWorkInput[] | undefined {
     if (this.inventoryState === "retired") return undefined;
+    // A peer can wake an idle Claude before init and stay busy past result.
+    if (message.type === "system" && message.subtype === "session_state_changed")
+      this.busy = message.state !== "idle";
     const changed = this.observeTools(message);
     const systemChanged = message.type === "system" ? this.observeSystem(message) : false;
     if ((!changed && !systemChanged) || this.inventoryState !== "supported") return undefined;
@@ -173,6 +178,7 @@ export class ClaudeRuntimeSafety {
   }
 
   canStopRuntime(): boolean {
+    if (this.busy) return false;
     if (this.inventoryState === "unknown" && !this.turnSeen) return true;
     return (
       this.inventoryState === "supported" &&

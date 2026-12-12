@@ -75,15 +75,21 @@ export function planProviderHistory(input: {
   return { kind: "append", entries: input.provider.slice(next.start) };
 }
 
-// A peer can resume a Claude child. Keep the attributed card in the timeline
-// and use it as a boundary only when Claude delivered it as a standalone turn.
-function peerTurn(item: TimelineEntry["item"]): Prompt | null {
+// A peer can wake a session or resume a child without a human prompt.
+// Only standalone deliveries start turns. Queued cards belong to the current one.
+function peerTurn(item: TimelineEntry["item"], claudeChild?: boolean): Prompt | null {
   if (
     item.type !== "tool_call" ||
     item.name !== "agent_message" ||
-    !item.callId.startsWith("claude-peer-turn:") ||
     item.detail.type !== "plain_text" ||
-    !item.detail.text ||
+    !item.detail.text
+  )
+    return null;
+  if (!claudeChild && item.callId.startsWith("claude-session-peer:"))
+    return { id: item.callId, text: item.detail.text };
+  if (
+    !claudeChild ||
+    !item.callId.startsWith("claude-peer-turn:") ||
     typeof item.metadata?.senderTaskId !== "string"
   )
     return null;
@@ -100,7 +106,7 @@ function ownedPrompts(
   let trailingUndeliveredPrompt = false;
   for (const row of rows) {
     if (row.item.type !== "user_message") {
-      const peer = claudeChild && peerTurn(row.item);
+      const peer = peerTurn(row.item, claudeChild);
       if (peer) acknowledged.push(peer);
       continue;
     }
@@ -128,7 +134,7 @@ function providerPrompts(
   entries.forEach((entry, start) => {
     const { item } = entry;
     if (item.type !== "user_message") {
-      const peer = claudeChild && peerTurn(item);
+      const peer = peerTurn(item, claudeChild);
       if (peer) prompts.push({ ...peer, start });
       return;
     }
