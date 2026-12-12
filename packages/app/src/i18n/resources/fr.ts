@@ -150,6 +150,7 @@ export const fr: TranslationResources = {
     },
   },
   composer: {
+    acceptSuggestion: "Accepter la suggestion",
     placeholders: {
       desktop: "Écrivez à l’agent, mentionnez des @fichiers ou utilisez les /commandes et /skills",
       mobile: "Message, @fichiers, /commandes",
@@ -3549,6 +3550,10 @@ export const fr: TranslationResources = {
           prompt: "Message de reprise",
           edit: "Modifier",
           editAccessibilityLabel: "Modifier le message",
+        },
+        promptSuggestions: {
+          title: "Suggérer le prochain message",
+          hint: "Grok reçoit des extraits de conversations, même avec d’autres fournisseurs. Ses outils peuvent lire et modifier des fichiers dans le répertoire de travail de la session sans demander d’autorisation.",
         },
         idleRuntimeCleanup: {
           title: "Libérer les agents inactifs",

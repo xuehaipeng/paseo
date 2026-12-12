@@ -149,6 +149,7 @@ export const ja: TranslationResources = {
     },
   },
   composer: {
+    acceptSuggestion: "提案を採用",
     placeholders: {
       desktop: "エージェントにメッセージ、@ファイル、/コマンドや/スキルを入力",
       mobile: "メッセージ、@ファイル、/コマンド",
@@ -3506,6 +3507,10 @@ export const ja: TranslationResources = {
           prompt: "再開メッセージ",
           edit: "編集",
           editAccessibilityLabel: "メッセージを編集",
+        },
+        promptSuggestions: {
+          title: "次のプロンプトを提案",
+          hint: "他のプロバイダーとの会話も含め、会話の一部が Grok に送信されます。Grok のツールは承認なしでセッションの作業ディレクトリ内のファイルを読み取り、変更できます。",
         },
         idleRuntimeCleanup: {
           title: "アイドル状態のエージェントを解放",

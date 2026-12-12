@@ -1,3 +1,4 @@
+import type { PromptSuggestions } from "./agent/prompt-suggestions.js";
 import { DiffSession } from "./diff/index.js";
 import { type WorkspaceRuntimeStore } from "./workspace-runtime-store/index.js";
 import type { AgentMessageBehavior, AgentMessageDelivery } from "./agent/agent-messages/index.js";
@@ -579,6 +580,7 @@ export interface SessionOptions {
   paseoHome: string;
   worktreesRoot?: string;
   agentManager: AgentManager;
+  promptSuggestions?: PromptSuggestions;
   agentStorage: AgentStorage;
   messageReceipts: Pick<MessageReceipts, "send" | "accept">;
   agentMessages: AgentMessageDelivery;
@@ -927,6 +929,7 @@ export class Session {
   private readonly rewindInitiators = new Map<string, object | undefined>();
 
   private agentManager: AgentManager;
+  private readonly promptSuggestions?: PromptSuggestions;
   private readonly agentStorage: AgentStorage;
   private readonly projectRegistry: ProjectRegistry;
   private readonly workspaceRegistry: WorkspaceRegistry;
@@ -1140,6 +1143,7 @@ export class Session {
       logger: this.sessionLogger,
     });
     this.agentManager = agentManager;
+    this.promptSuggestions = options.promptSuggestions;
     this.agentStorage = agentStorage;
     this.projectRegistry = projectRegistry;
     this.workspaceRegistry = workspaceRegistry;
@@ -3562,6 +3566,15 @@ export class Session {
       }
       case "agent.timeline.set_subscription.request":
         return this.handleAgentTimelineSubscription(msg, source);
+      case "agent.prompt_suggestion.generate.request":
+        return this.handleGenerateSuggestion(msg);
+      case "agent.prompt_suggestion.report.request":
+        this.promptSuggestions?.report(msg.event, msg.displayMs);
+        this.emit({
+          type: "agent.prompt_suggestion.report.response",
+          payload: { requestId: msg.requestId },
+        });
+        return Promise.resolve();
       case "agent.fork_context.request":
         return this.handleAgentForkContextRequest(msg);
       default:
@@ -10075,6 +10088,16 @@ export class Session {
         source,
       );
     }
+  }
+
+  private async handleGenerateSuggestion(
+    msg: Extract<SessionInboundMessage, { type: "agent.prompt_suggestion.generate.request" }>,
+  ) {
+    const suggestion = await this.promptSuggestions?.generate(msg.agentId, msg.turnId);
+    this.emit({
+      type: "agent.prompt_suggestion.generate.response",
+      payload: { requestId: msg.requestId, suggestion: suggestion ?? null },
+    });
   }
 
   private async handleAgentForkContextRequest(

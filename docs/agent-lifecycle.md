@@ -307,7 +307,7 @@ They gate a background agent placed in an existing workspace or under a caller o
 
 ### Private daemon helpers
 
-Branch-name and commit-message generators still use private disposable internal runtimes.
+Branch names, commit messages and next-prompt suggestions use private disposable internal runtimes.
 `AgentManager` does not persist them or their provider sessions, excludes them from public
 discovery and plugin hooks, and drops their timelines on archive. An archived helper retains
 its exact-ID result briefly to cover completion before a waiter attaches. This internal

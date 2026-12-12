@@ -148,6 +148,7 @@ export const zhCN: TranslationResources = {
     },
   },
   composer: {
+    acceptSuggestion: "采纳建议",
     placeholders: {
       desktop: "给 Agent 发消息，标记 @files，或使用 /commands 和 /skills",
       mobile: "发消息，@files，/commands",
@@ -3436,6 +3437,10 @@ export const zhCN: TranslationResources = {
           prompt: "恢复提示",
           edit: "编辑",
           editAccessibilityLabel: "编辑提示",
+        },
+        promptSuggestions: {
+          title: "建议下一条提示词",
+          hint: "Grok 会收到对话片段，包括使用其他提供商的会话。它的工具无需批准即可读取和修改会话工作目录中的文件。",
         },
         idleRuntimeCleanup: {
           title: "释放空闲 Agent",

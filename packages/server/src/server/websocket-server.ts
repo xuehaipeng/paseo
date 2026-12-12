@@ -1,3 +1,5 @@
+import { createMetricsLogger } from "./logger.js";
+import { PromptSuggestions } from "./agent/prompt-suggestions.js";
 import { LRUCache } from "lru-cache";
 import {
   FrameTransport,
@@ -758,6 +760,7 @@ export class VoiceAssistantWebSocketServer {
   private readonly daemonVersion: string;
   private readonly daemonRuntimeConfig: DaemonRuntimeConfig | undefined;
   private readonly agentManager: AgentManager;
+  private readonly promptSuggestions: PromptSuggestions;
   private readonly agentStorage: AgentStorage;
   public readonly messageReceipts: MessageReceipts;
   readonly agentMessages: AgentMessageDelivery;
@@ -1101,11 +1104,18 @@ export class VoiceAssistantWebSocketServer {
       providerSnapshotManager: this.providerSnapshotManager,
       updateProviderRegistry: (state) => this.agentManager.updateProviderRegistry(state),
     });
+    this.promptSuggestions = new PromptSuggestions(
+      agentManager,
+      createMetricsLogger(this.logger),
+      daemonConfigStore.get().promptSuggestions === true,
+    );
     const unsubscribeChange = this.daemonConfigStore.onChange((config) => {
+      this.promptSuggestions.setEnabled(config.promptSuggestions === true);
       this.broadcastDaemonConfigChanged(config);
     });
     this.unsubscribeDaemonConfigChange = () => {
       unsubscribeProviderConfig();
+      this.promptSuggestions.close();
       unsubscribeChange();
     };
 
@@ -2075,6 +2085,7 @@ export class VoiceAssistantWebSocketServer {
       paseoHome: this.paseoHome,
       worktreesRoot: this.worktreesRoot,
       agentManager: this.agentManager,
+      promptSuggestions: this.promptSuggestions,
       agentStorage: this.agentStorage,
       messageReceipts: this.messageReceipts,
       agentMessages: this.agentMessages,
@@ -2649,6 +2660,7 @@ export class VoiceAssistantWebSocketServer {
         skillManagement: true,
         // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, remove gate after 2027-04-26.
         idleRuntimeCleanupSetting: true,
+        promptSuggestions: true,
         resumeOnStartupSetting: true,
         // COMPAT(metadataGenerationInstructions): added in v0.18.0, remove gate after 2027-06-01.
         metadataGenerationInstructions: true,

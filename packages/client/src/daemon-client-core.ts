@@ -4922,6 +4922,26 @@ export class DaemonClientCore {
     );
   }
 
+  async suggestPrompt(agentId: string, turnId: string): Promise<string | null> {
+    const result =
+      await this.sendNamespacedCorrelatedSessionRequest<"agent.prompt_suggestion.generate.response">(
+        {
+          timeout: 20_000,
+          message: { type: "agent.prompt_suggestion.generate.request", agentId, turnId },
+        },
+      );
+    return result.suggestion;
+  }
+
+  async reportPromptSuggestion(
+    event: "shown" | "accepted" | "dismissed",
+    displayMs?: number,
+  ): Promise<void> {
+    await this.sendNamespacedCorrelatedSessionRequest<"agent.prompt_suggestion.report.response">({
+      message: { type: "agent.prompt_suggestion.report.request", event, displayMs },
+    });
+  }
+
   async buildAgentForkContext(
     agentId: string,
     options: AgentForkContextOptions = {},

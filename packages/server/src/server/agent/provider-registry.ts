@@ -442,6 +442,9 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     get controls() {
       return inner.controls;
     },
+    get reportedSelection() {
+      return inner.reportedSelection;
+    },
     get openOptionsPatch() {
       return inner.openOptionsPatch;
     },
@@ -909,6 +912,21 @@ function addDerivedProviders(
             providerId,
             label: override.label ?? providerId,
           };
+          if (providerId === "grok") {
+            return new GenericACPAgentClient({
+              ...acpOptions,
+              configFeatureOptions: [
+                {
+                  id: "fast",
+                  configId: "fast",
+                  label: "Fast",
+                  description: "Grok fast mode",
+                  tooltip: "Select Grok fast mode",
+                  icon: "zap",
+                },
+              ],
+            });
+          }
           if (providerId === "cursor") {
             return new CursorACPAgentClient(acpOptions);
           }

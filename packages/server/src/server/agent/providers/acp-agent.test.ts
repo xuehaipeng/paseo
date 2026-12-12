@@ -1004,11 +1004,13 @@ describe("mapACPUsage", () => {
         outputTokens: 7,
         totalTokens: 18,
         cachedReadTokens: 5,
+        cachedWriteTokens: 3,
       }),
     ).toEqual({
       inputTokens: 11,
       outputTokens: 7,
       cachedInputTokens: 5,
+      cacheWriteTokens: 3,
     });
   });
 });
@@ -2160,6 +2162,30 @@ describe("ACPAgentSession options against an ACP agent", () => {
     await session.initializeNewSession();
     return { session, optionEvents };
   }
+
+  test("reports only selectors actually confirmed by ACP, including unchanged ones", async () => {
+    const { session } = await openSession({ providerOptions: { agent: "Probe Agent" } });
+    expect(session.openOptionsPatch).toEqual({});
+    expect(session.reportedSelection).toEqual({
+      model: null,
+      thinkingOptionId: "low",
+      features: { agent: "Probe Agent" },
+    });
+    const missing = await openSession({
+      providerOptions: { agent: "Probe Agent" },
+      scenario: { options: [] },
+    });
+    expect(missing.session.reportedSelection).toEqual({
+      model: null,
+      thinkingOptionId: null,
+      features: {},
+    });
+    const unmapped = await openSession({
+      providerOptions: {},
+      scenario: { options: [thoughtOption("medium")] },
+    });
+    expect(unmapped.session.reportedSelection?.thinkingOptionId).toBeNull();
+  });
 
   test("a select the agent opened differently from the options is the open patch, not an event", async () => {
     const { session, optionEvents } = await openSession({

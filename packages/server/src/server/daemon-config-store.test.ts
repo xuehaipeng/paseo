@@ -1476,6 +1476,11 @@ describe("DaemonConfigStore", () => {
 
     await store.patch({ idleRuntimeCleanup: true });
     expect(loadConfig(paseoHome, { env: {} }).idleRuntimeCleanup).toBe(true);
+    expect(loadConfig(paseoHome, { env: {} }).promptSuggestions).toBe(false);
+    expect((await store.patch({ promptSuggestions: true })).promptSuggestions).toBe(true);
+    expect(loadConfig(paseoHome, { env: {} }).promptSuggestions).toBe(true);
+    await store.patch({ promptSuggestions: false });
+    expect(loadPersistedConfig(paseoHome).agents?.promptSuggestions).toBe(false);
     await store.patch({ resumeOnStartup: false, resumePrompt: "Keep going.\n" });
     expect(loadPersistedConfig(paseoHome).agents).toMatchObject({
       resumeOnStartup: false,

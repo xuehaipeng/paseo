@@ -760,6 +760,25 @@ export interface ACPBeforeModeWriteResult {
   configOptions?: SessionConfigOption[];
 }
 
+// Grok Build supplies prompt accounting in _meta.usage instead of ACP's usage field.
+const metadataUsage = z.object({
+  inputTokens: z.number(),
+  outputTokens: z.number(),
+  cachedReadTokens: z.number().optional(),
+  cacheCreationTokens: z.number().optional(),
+});
+
+function readMetadataUsage(meta: PromptResponse["_meta"]): AgentUsage | undefined {
+  const parsed = metadataUsage.safeParse(meta?.usage);
+  if (!parsed.success) return undefined;
+  return {
+    inputTokens: parsed.data.inputTokens,
+    outputTokens: parsed.data.outputTokens,
+    cachedInputTokens: parsed.data.cachedReadTokens,
+    cacheWriteTokens: parsed.data.cacheCreationTokens,
+  };
+}
+
 export function mapACPUsage(usage: Usage | null | undefined): AgentUsage | undefined {
   if (!usage) {
     return undefined;
@@ -769,6 +788,7 @@ export function mapACPUsage(usage: Usage | null | undefined): AgentUsage | undef
     inputTokens: usage.inputTokens ?? undefined,
     outputTokens: usage.outputTokens ?? undefined,
     cachedInputTokens: usage.cachedReadTokens ?? undefined,
+    cacheWriteTokens: usage.cachedWriteTokens ?? undefined,
   };
 }
 
@@ -1196,7 +1216,7 @@ export class ACPAgentClient implements AgentClient {
         terminateProcess: this.terminateProcess,
       },
     );
-    await session.initializeNewSession();
+    await session.initializeNewSession(options?.signal);
     return session;
   }
 
@@ -2206,9 +2226,15 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     };
   }
 
-  async initializeNewSession(): Promise<void> {
+  async initializeNewSession(signal?: AbortSignal): Promise<void> {
+    const abort = () => {
+      void this.close().catch(() => this.logger.warn("Failed to cancel ACP startup"));
+    };
+    signal?.throwIfAborted();
+    signal?.addEventListener("abort", abort, { once: true });
     try {
-      const spawned = await this.spawnProcess();
+      const spawned = await this.spawnProcess(signal);
+      signal?.throwIfAborted();
       this.child = spawned.child;
       this.connection = spawned.connection;
       this.agentCapabilities = spawned.initialize.agentCapabilities ?? null;
@@ -2226,8 +2252,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
         await this.sessionUpdate(update);
       }
       await this.applyConfiguredOverrides();
+      signal?.throwIfAborted();
     } catch (error) {
       await this.closeAfterInitializationFailure(error);
+    } finally {
+      signal?.removeEventListener("abort", abort);
     }
   }
 
@@ -2476,6 +2505,24 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
   async getCurrentMode(): Promise<string | null> {
     return this.currentMode;
+  }
+
+  get reportedSelection() {
+    // Only an advertised choice can confirm the selection. Requested options and
+    // runtime defaults may still be present when a provider drops a selector.
+    const configOptions = this.configOptions;
+    const features: Record<string, string> = {};
+    for (const feature of this.configFeatureOptions) {
+      const value = reportedChoice(findSelectConfigFeatureOption(configOptions, feature));
+      if (value !== null) features[feature.id] = value;
+    }
+    return {
+      model: reportedChoice(findSelectConfigOption({ configOptions, category: "model" })),
+      thinkingOptionId: reportedChoice(
+        findSelectConfigOption({ configOptions, category: "thought_level" }),
+      ),
+      features,
+    };
   }
 
   get controls(): AgentOptionControl[] {
@@ -3531,7 +3578,7 @@ export class ACPAgentSession implements AgentSession, ACPClient {
     return resolveResumeProcessCwd(this.config.cwd, this.resumePurpose);
   }
 
-  private async spawnProcess(): Promise<SpawnedACPProcess> {
+  private async spawnProcess(startupSignal?: AbortSignal): Promise<SpawnedACPProcess> {
     const prefix = await resolveProviderLaunch({
       commandConfig: this.runtimeSettings?.command,
       defaultBinary: this.defaultCommand[0],
@@ -3543,9 +3590,11 @@ export class ACPAgentSession implements AgentSession, ACPClient {
 
     const command = prefix.command;
     const args = [...prefix.args, ...this.defaultCommand.slice(1)];
+    const cwd = await this.resolveProcessCwd();
+    startupSignal?.throwIfAborted();
     const child = spawnProcess(command, args, {
       wrap: this.wrap,
-      cwd: await this.resolveProcessCwd(),
+      cwd,
       ...createProviderEnvSpec({
         runtimeSettings: this.runtimeSettings,
         overlays: [this.launchEnv],
@@ -4110,7 +4159,8 @@ export class ACPAgentSession implements AgentSession, ACPClient {
   }
 
   private handlePromptResponse(response: PromptResponse, turnId: string): void {
-    this.currentTurnUsage = mapACPUsage(response.usage) ?? this.currentTurnUsage;
+    this.currentTurnUsage =
+      mapACPUsage(response.usage) ?? readMetadataUsage(response._meta) ?? this.currentTurnUsage;
 
     switch (response.stopReason) {
       case "cancelled":
@@ -4344,6 +4394,11 @@ function findSelectConfigFeatureOption(
       (featureOption.category === undefined || entry.category === featureOption.category),
   );
   return option ?? null;
+}
+
+function reportedChoice(option: SelectConfigOption | null): string | null {
+  if (!option) return null;
+  return findSelectConfigChoice({ option, value: option.currentValue })?.value ?? null;
 }
 
 function findSelectConfigChoice({
