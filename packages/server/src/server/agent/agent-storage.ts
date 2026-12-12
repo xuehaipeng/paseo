@@ -3,6 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { Logger } from "pino";
 import type { JsonValue } from "@getpaseo/protocol/agent-types";
+import { getParentAgentIdFromLabels } from "@getpaseo/protocol/agent-labels";
 
 import { writeJsonFileAtomic } from "../atomic-file.js";
 import {
@@ -265,6 +266,17 @@ export class AgentStorage {
 
   async initialize(): Promise<void> {
     await this.load();
+  }
+
+  // Handoff revalidates synchronously in the close lane after loading the agent.
+  // A closed intermediate agent can still connect a live grandchild to its root.
+  cachedParentIds(): ReadonlyMap<string, string> {
+    const parents = new Map<string, string>();
+    for (const record of this.cache.values()) {
+      const parent = getParentAgentIdFromLabels(record.labels);
+      if (parent) parents.set(record.id, parent);
+    }
+    return parents;
   }
 
   async listAll(): Promise<StoredAgentRecord[]> {

@@ -2287,6 +2287,7 @@ test("Stop holds a queued non-agent message and delivers it after a direct promp
   await recipient.tick(10_000);
   expect(recipient.sent).toEqual([]);
   expect(recipient.delivery.hasPending("recipient")).toBe(false);
+  expect(recipient.delivery.hasPending("recipient", { includeHeld: true })).toBe(true);
 
   const next = await recipient.person("Resume now", "person-after-stop");
   expect(next.prompt).toBe("Resume now");

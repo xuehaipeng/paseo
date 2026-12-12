@@ -1683,9 +1683,10 @@ async function assemblePaseoDaemon({
   const idleRuntimeCleanup = createIdleRuntimeCleanup({
     enabled: daemonConfigStore.get().idleRuntimeCleanup !== false,
     runtimes: () => agentManager.getRuntimeCleanupCandidates(),
-    isProtected: (agentId) =>
+    storedParents: () => agentStorage.cachedParentIds(),
+    isProtected: (agentId, options) =>
       finishSubscriptions.hasPendingForCaller(agentId) ||
-      (wsServer?.agentMessages.hasPending(agentId) ?? false),
+      (wsServer?.agentMessages.hasPending(agentId, options) ?? false),
     logger,
   });
 

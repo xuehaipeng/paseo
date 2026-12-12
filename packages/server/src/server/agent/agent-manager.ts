@@ -6,7 +6,10 @@ import type {
 } from "../plugins/agent-tools.js";
 import { LaunchWrapUnsupportedError, ProviderOptionsValidationError } from "./provider-options.js";
 import type { AgentToolResult } from "@getpaseo/plugin/server";
-import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
+import type {
+  ClaudeRuntimeRelease,
+  RuntimeCleanupCandidate,
+} from "./idle-runtime-cleanup/index.js";
 import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
 import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
 import { sharedClaudeRewind, matchesClaudeSnapshot } from "./providers/claude/shared-sessions.js";
@@ -1364,7 +1367,7 @@ export class AgentManager {
     { readonly openedAt: number }
   >();
   private readonly transferringClaude = new Set<string>();
-  private releaseClaudeRuntime?: (agentId: string, sessionId: string) => Promise<boolean>;
+  private releaseClaudeRuntime?: ClaudeRuntimeRelease;
   private readonly collectingRuntimes = new Set<string>();
   private readonly activeProviderSwitches = new Map<
     string,
@@ -2738,7 +2741,7 @@ export class AgentManager {
     await client.validateClaudeSelection(id, cwd);
   }
 
-  setClaudeRuntimeRelease(release: (agentId: string, sessionId: string) => Promise<boolean>) {
+  setClaudeRuntimeRelease(release: ClaudeRuntimeRelease) {
     this.releaseClaudeRuntime = release;
   }
 
@@ -2847,7 +2850,7 @@ export class AgentManager {
       // A queued message may have arrived during a durable release. Only an
       // explicit return can reclaim that dormant session and unblock delivery.
       const reclaim = target === "paseo" && transfer.released && !this.agents.has(agentId);
-      if (!reclaim && !(await this.releaseClaudeRuntime(agentId, sessionId)))
+      if (!reclaim && !(await this.releaseClaudeRuntime(agentId, sessionId, { outgoing })))
         throw new Error(
           "Finish pending messages, approvals and child tasks before switching apps.",
         );
