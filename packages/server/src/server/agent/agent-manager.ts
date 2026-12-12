@@ -2495,7 +2495,7 @@ export class AgentManager {
       },
     );
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
-    const createOptions = this.buildCreateSessionOptions(options);
+    const createOptions = this.buildCreateSessionOptions(storedConfig, options);
     const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
     const session = await client.createSession(providerLaunchConfig, launchContext, createOptions);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
@@ -2518,12 +2518,13 @@ export class AgentManager {
     return agent;
   }
 
-  private buildCreateSessionOptions(options?: {
-    persistSession?: boolean;
-  }): AgentCreateSessionOptions | undefined {
-    return options?.persistSession === undefined
-      ? undefined
-      : { persistSession: options.persistSession };
+  private buildCreateSessionOptions(
+    config: AgentSessionConfig,
+    { background, persistSession }: Pick<CreateAgentOptions, "background" | "persistSession">,
+  ): AgentCreateSessionOptions | undefined {
+    if (config.provider === "claude" && !config.internal && !background && persistSession !== false)
+      return { sharedClaude: true, persistSession };
+    return persistSession === undefined ? undefined : { persistSession };
   }
 
   // Reconstruct an agent from provider persistence. Callers should explicitly
@@ -3424,7 +3425,11 @@ export class AgentManager {
         own: storedConfig.providerOptions,
       });
 
-      targetSession = await targetClient.createSession(providerLaunchConfig, launchContext);
+      targetSession = await targetClient.createSession(
+        providerLaunchConfig,
+        launchContext,
+        this.buildCreateSessionOptions(storedConfig, source),
+      );
       await this.requireExternalMcpSupport(targetSession, providerLaunchConfig, launchContext);
       const targetRuntimeInfo = await targetSession.getRuntimeInfo().catch(() => undefined);
       const targetPersistence = normalizePersistenceForConfig(
@@ -3671,7 +3676,11 @@ export class AgentManager {
       const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
       session = handle
         ? await client.resumeSession(handle, providerLaunchConfig, launchContext)
-        : await client.createSession(providerLaunchConfig, launchContext);
+        : await client.createSession(
+            providerLaunchConfig,
+            launchContext,
+            this.buildCreateSessionOptions(storedConfig, existing),
+          );
       await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
       this.assertVoiceSpeakSupportIfRequired(session, providerLaunchConfig, launchContext, options);
       this.assertAcceptingAgentRegistrations();

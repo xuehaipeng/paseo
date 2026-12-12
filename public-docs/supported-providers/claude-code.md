@@ -26,11 +26,13 @@ If your Claude login expires, sign in again in the Claude Code CLI and start a n
 
 In **New workspace**, choose a recent Claude Code conversation or search for one. A new agent tab in an existing workspace shows sessions for that directory. Choose the host where you ran Claude Code. A paired phone uses the same host and needs write access to continue a conversation.
 
+Paseo also checks conversations you start here. If you continue one in Claude before switching back, choose **Continue in Paseo** to review the new turns before sending again. Paseo keeps a rejected attempt in the timeline and never resends it automatically.
+
 Finish the turn and close the session in Claude Code before sending from Paseo. An idle Claude window can still hold an older copy of the conversation. If Paseo reports an open writer or an incomplete reply, finish the work in Claude and try again.
 
 Open **Claude Code …** above the composer to switch apps. Finish pending approvals, messages and child tasks first.
 
-- **Continue in Claude Desktop** asks the host to open the session in Claude Desktop’s Code tab.
+- **Continue in Claude Desktop** asks the host to open the session in Claude Desktop’s Code tab. Use a subscription sign-in on the host with the same account and organization in both apps.
 - **Continue in terminal** copies a resume command. Run it in the original directory on the host.
 - **Continue in Paseo** checks for new turns and returns control to Paseo. Use this if Desktop could not open. The handoff survives a daemon restart.
 

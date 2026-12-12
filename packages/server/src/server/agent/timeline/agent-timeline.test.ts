@@ -1614,6 +1614,22 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)("provider history over a $name backend
     expect(backend.appends.length).toBe(appendsBefore);
   });
 
+  it("can catch up after a rejected send without delivering or erasing the rejected prompt", async () => {
+    const { timeline } = await owned([
+      prompt("a"),
+      reply("A"),
+      { ...submitted("blocked"), rejected: true },
+    ]);
+    const incoming = [prompt("a"), reply("A"), prompt("b"), reply("B")];
+    await expect(timeline.reconcileProviderHistory(scope, incoming)).resolves.toMatchObject({
+      kind: "appended",
+    });
+    await expect(timeline.reconcileProviderHistory(scope, incoming)).resolves.toMatchObject({
+      kind: "unchanged",
+    });
+    expect(texts(await timeline.readRows(scope))).toEqual(["a", "A", "blocked", "b", "B"]);
+  });
+
   it("does not append provider turns after a prompt the provider never received", async () => {
     const { timeline } = await owned([prompt("a"), reply("A"), submitted("refused")]);
 

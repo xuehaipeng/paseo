@@ -43,6 +43,8 @@ deleting the agent, or a provider removing one of its own children, deletes hist
   sessions can append complete turns when the provider history starts with the same prompt
   IDs and text in order. Existing replies stay as recorded. If prompts differ, for example
   because the provider stored expanded attachment text, keep the chat and report a mismatch.
+  Keep rejected prompts visible and exclude them from the provider prefix. A send without
+  an acknowledgement can still be in flight and blocks catch-up until it settles.
 - **Shared Claude sessions** follow the active transcript branch. An idle Claude process can
   append a sibling turn after another process continues the same UUID. File order alone would
   show both branches. Check the native reply and child files across replay. Reconcile Claude

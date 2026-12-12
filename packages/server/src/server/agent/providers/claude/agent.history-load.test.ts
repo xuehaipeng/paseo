@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { createTestPaseoDaemon } from "../../../test-utils/paseo-daemon.js";
 import { AgentManager } from "../../agent-manager.js";
+import { AgentStorage } from "../../agent-storage.js";
 import { createStoredAgentTimeline } from "../../timeline/index.js";
 import { openTestTimelineDatabase } from "../../timeline/testing.js";
 import type { ClaudeRewindSdk } from "./rewind.js";
@@ -66,9 +67,14 @@ describe("ClaudeAgentSession persisted history load", () => {
     return client.resumeSession({ provider: "claude", sessionId: SESSION_ID }, { cwd });
   }
 
-  function replyFactory(text: string, messageId = "live-reply"): ClaudeQueryFactory {
+  function replyFactory(
+    text: string,
+    messageId = "live-reply",
+    sessionId?: string,
+  ): ClaudeQueryFactory {
     return (() => {
       const messages = [
+        ...(sessionId ? [{ type: "system", subtype: "init", session_id: sessionId }] : []),
         { type: "assistant", uuid: messageId, message: { content: text } },
         { type: "result", subtype: "success", total_cost_usd: 0 },
       ];
@@ -78,6 +84,7 @@ describe("ClaudeAgentSession persisted history load", () => {
           return value ? { done: false, value } : { done: true, value: undefined };
         },
         close() {},
+        async applyFlagSettings() {},
         async return() {
           return { done: true, value: undefined };
         },
@@ -185,6 +192,56 @@ describe("ClaudeAgentSession persisted history load", () => {
     expect(switched.scope).not.toEqual(catalog.scope);
     expect(switched.lookup(forkId)).toBeNull();
   });
+
+  test.skipIf(process.platform === "win32")(
+    "checks a Paseo-created Claude session before the first handoff",
+    async () => {
+      const sessionId = "00000000-0000-4000-8000-000000000321";
+      const executable = path.join(tempRoot, "claude");
+      writeFileSync(executable, "#!/bin/sh\necho '[]'\n", { mode: 0o755 });
+      const logger = pino({ level: "silent" });
+      const client = new ClaudeAgentClient({
+        logger,
+        resolveVersion: async () => "2.1.346",
+        resolveBinary: async () => executable,
+        queryFactory: replyFactory("Paseo reply", "a1", sessionId),
+      });
+      const registry = new AgentStorage(path.join(tempRoot, "agents"), logger);
+      await registry.initialize();
+      const manager = new AgentManager({ clients: { claude: client }, registry, logger });
+      const agent = await manager.createAgent({ provider: "claude", cwd }, undefined, {
+        workspaceId: "workspace",
+      });
+      try {
+        const first = await Array.fromAsync(manager.streamAgent(agent.id, "first"));
+        expect(first.at(-1)).toMatchObject({
+          type: "turn_completed",
+        });
+        await vi.waitFor(async () =>
+          expect((await registry.get(agent.id))?.persistence?.sessionId).toBe(sessionId),
+        );
+        const record = await registry.get(agent.id);
+        expect(record?.persistence?.metadata?.claudeSessionScope).toBe(
+          (await readDesktopSessions(process.env)).scope,
+        );
+        const file = path.join(path.dirname(transcriptPath()), sessionId + ".jsonl");
+        mkdirSync(path.dirname(file), { recursive: true });
+        writeFileSync(
+          file,
+          JSON.stringify({
+            type: "assistant",
+            uuid: "external",
+            message: { stop_reason: "end_turn" },
+          }),
+        );
+        await expect(
+          Array.fromAsync(manager.streamAgent(agent.id, "stale", { clientMessageId: "blocked" })),
+        ).rejects.toThrow(/Continue in Paseo/);
+      } finally {
+        await manager.closeAgent(agent.id);
+      }
+    },
+  );
 
   test("blocks idle writers and incomplete tool calls while excluding Paseo's own process", async () => {
     const openSession = { sessionId: SESSION_ID, cwd, pid: 45, status: "idle" };
