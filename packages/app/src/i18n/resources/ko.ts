@@ -148,6 +148,7 @@ export const ko: TranslationResources = {
     },
   },
   composer: {
+    acceptSuggestion: "제안 수락",
     placeholders: {
       desktop: "에이전트에게 메시지를 보내거나 @files 태그, /commands, /skills를 사용하세요",
       mobile: "메시지, @files, /commands",
@@ -3558,6 +3559,10 @@ export const ko: TranslationResources = {
           prompt: "재개 메시지",
           edit: "편집",
           editAccessibilityLabel: "메시지 편집",
+        },
+        promptSuggestions: {
+          title: "다음 프롬프트 제안",
+          hint: "다른 제공업체와 나눈 대화를 포함해 대화 일부가 Grok에 전송됩니다. Grok 도구는 승인 없이 세션의 작업 디렉터리에서 파일을 읽고 수정할 수 있습니다.",
         },
         idleRuntimeCleanup: {
           title: "유휴 에이전트 해제",

@@ -94,6 +94,16 @@ Agent Provider，包括 Paseo 自带的一等 Provider 和你在 `agents.provide
 
 心智模型见 [Provider](/docs/providers)，Paseo 可以启动的全部 Agent 见[支持的 Provider](/docs/supported-providers)。要让 Claude 指向兼容 Anthropic 的端点（Z.AI、Alibaba/Qwen）、使用多个配置、自定义二进制文件、ACP Agent，以及了解 `additionalModels` 的合并行为，见[自定义 Provider](/docs/custom-providers)。完整的字段参考在 GitHub 上的 [docs/custom-providers.md](https://github.com/getpaseo/paseo/blob/main/docs/custom-providers.md)。
 
+## 下一条提示词建议 {#next-prompt-suggestions}
+
+从主机的提供商目录中添加 Grok，并在该主机上登录 Grok Build CLI。在 **设置 → 主机 → 守护进程** 中打开 **建议下一条提示词**，或在主机配置中将 `agents.promptSuggestions` 设为 `true`。此功能默认关闭。
+
+**即使你使用其他提供商，Grok 也会收到对话片段。** 它的工具无需批准即可读取和修改会话工作目录中的文件。每次生成都会使用主机上的 Grok 账户。Paseo 请求使用 Claude Opus 5.5、中等推理强度和快速模式。如果 Grok 无法确认这些设置，Paseo 会跳过本次建议。
+
+收到回复后，点击采纳按钮，或在已聚焦的空输入框中按 Tab。你可以编辑草稿，确认后再发送。输入其他内容或按 Escape 可忽略建议。关闭此设置会清除该主机上待处理的建议。
+
+主机会在 `daemon.log` 中记录显示延迟、计数、采纳率和可用的令牌用量。这些指标不含对话文本或身份标识。
+
 ## 空闲运行时 {#idle-runtimes}
 
 当 daemon 的基础条件允许清理，且 Provider 已实现的安全检查也允许时，Paseo 会在可恢复的 Agent 空闲一小时后释放其进程。你的下一条提示词会恢复同一个会话。要为整个主机禁用此功能，请在 **设置 → 主机 → 守护进程** 中关闭 **释放空闲 Agent**，或设置：

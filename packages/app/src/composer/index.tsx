@@ -2471,6 +2471,30 @@ function ComposerContentImpl({
 
   const isSubmitLoadingVisible =
     isProcessing || isSubmitLoading || isUploadingFile || pendingNativeImagePastes > 0;
+  const canSuggest =
+    inputRevealed &&
+    isConnected &&
+    hasAgent &&
+    inputMode === "chat" &&
+    !readOnly &&
+    !commandDraft &&
+    !hasPendingPermission &&
+    !isSubmitLoadingVisible;
+  const suggestionSource = useMemo(
+    () =>
+      canSuggest
+        ? {
+            serverId,
+            agentId,
+            textSource,
+            recall,
+            getDraftRevision,
+            busy: hasActiveTurn,
+          }
+        : undefined,
+    [canSuggest, serverId, agentId, textSource, recall, getDraftRevision, hasActiveTurn],
+  );
+
   const isSubmitDisabled =
     isSubmitLoadingVisible || (waitForForgeAutoAttachOnSubmit && isForgeResolving);
 
@@ -2588,6 +2612,7 @@ function ComposerContentImpl({
         client={client}
         isReadyForDictation={isDictationReady}
         placeholder={messagePlaceholder}
+        suggestionSource={suggestionSource}
         autoFocus={messageInputAutoFocus}
         autoFocusKey={`${serverId}:${agentId}:${autoFocusKey ?? ""}`}
         disabled={isSubmitLoading}

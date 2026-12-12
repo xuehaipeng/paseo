@@ -17,6 +17,7 @@ private let namedKeyInputs: [String: String] = [
   "Escape": UIKeyCommand.inputEscape,
   "ArrowUp": UIKeyCommand.inputUpArrow,
   "ArrowDown": UIKeyCommand.inputDownArrow,
+  "Tab": "\t",
   "Enter": "\r",
 ]
 
@@ -94,7 +95,7 @@ public class PaseoHardwareKeyboardModule: Module {
 
     Function("setOverlayKeys") { (keys: [String]) in
       DispatchQueue.main.async {
-        overlayKeys = Set(keys).intersection(["Enter", "ArrowUp", "ArrowDown"])
+        overlayKeys = Set(keys).intersection(["Enter", "ArrowUp", "ArrowDown", "Tab"])
         UIMenuSystem.main.setNeedsRebuild()
       }
     }

@@ -74,6 +74,9 @@ import { isRasterImageFile } from "@/attachments/file-types";
 import type { ComposerAttachment } from "@/attachments/types";
 import type { ImageAttachment, MessagePayload, TextReplacement } from "@/composer/types";
 import { focusWithRetries } from "@/utils/web-focus";
+import { Button } from "@/components/ui/button";
+import ArrowRightToLine from "lucide-react-native/icons/arrow-right-to-line";
+import { usePromptSuggestion, type SuggestionSource } from "../use-prompt-suggestion";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Shortcut } from "@/components/ui/shortcut";
 import {
@@ -157,6 +160,7 @@ export interface ComposerKeyPressEvent {
 }
 
 export interface MessageInputProps {
+  suggestionSource?: SuggestionSource;
   editingSession?: ComposerEditingSession;
   submissionError?: React.ReactNode;
   value: string;
@@ -725,6 +729,7 @@ interface ComposerTextSurfaceProps {
   fullscreen: boolean;
   compact: boolean;
   onRenderedLinesChange: (lines: number) => void;
+  onAcceptSuggestion?: () => void;
   focusHintVisible: boolean;
   focusInputKeys: ShortcutChord | null | undefined;
   focusHintLabel: string;
@@ -736,6 +741,7 @@ interface ComposerTextSurfaceProps {
  * state of this composer rather than a second one.
  */
 function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElement {
+  const { t } = useTranslation();
   const { onChangeText, onRenderedLinesChange } = props;
   const [measurementText, setMeasurementText] = useState(props.value);
   useEffect(() => {
@@ -754,7 +760,8 @@ function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElemen
     [onRenderedLinesChange],
   );
   const { isActiveComposer } = useComposerKeyboardScope();
-  const { focusHintLabel, focusHintVisible, focusInputKeys } = props;
+  const { focusHintVisible, focusInputKeys, onAcceptSuggestion } = props;
+  const focusHintLabel = onAcceptSuggestion ? t("composer.acceptSuggestion") : props.focusHintLabel;
   const [focusHintLayout, setFocusHintLayout] = useState<{ label: string; width: number }>();
   const handleFocusHintLayout = useCallback(
     (event: LayoutChangeEvent) => {
@@ -768,7 +775,7 @@ function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElemen
     Boolean(focusInputKeys) &&
     focusHintLabel.trim().length > 0;
   const focusHintWidth =
-    shouldShowFocusHint && focusHintLayout?.label === focusHintLabel
+    (onAcceptSuggestion || shouldShowFocusHint) && focusHintLayout?.label === focusHintLabel
       ? focusHintLayout.width
       : undefined;
   // Make room for the hint in the same render that reveals it.
@@ -821,7 +828,21 @@ function ComposerTextSurface(props: ComposerTextSurfaceProps): React.ReactElemen
         onPasteError={props.onPasteError}
         autoFocus={props.autoFocus}
       />
-      {shouldShowFocusHint ? (
+      {onAcceptSuggestion ? (
+        <View style={styles.acceptSuggestion} onLayout={handleFocusHintLayout}>
+          <Button
+            size="sm"
+            variant="secondary"
+            leftIcon={ArrowRightToLine}
+            accessibilityLabel={focusHintLabel}
+            testID="accept-prompt-suggestion"
+            onPress={onAcceptSuggestion}
+          >
+            {props.compact ? null : focusHintLabel}
+          </Button>
+        </View>
+      ) : null}
+      {!onAcceptSuggestion && shouldShowFocusHint ? (
         <Text
           key={focusHintLabel}
           style={[styles.focusHintText, focusHintWidth === undefined && styles.unmeasuredFocusHint]}
@@ -1697,6 +1718,22 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
     );
     const showRealtimeOverlay = isRealtimeVoiceForCurrentAgent;
     const showOverlay = showDictationOverlay || showRealtimeOverlay;
+    const readCurrentText = useCallback(
+      () => textInputRef.current?.getText() ?? valueRef.current,
+      [],
+    );
+    const suggestion = usePromptSuggestion({
+      source: props.suggestionSource,
+      covered: showOverlay,
+      fullscreen: isFullscreen,
+      attachments,
+      focused: isInputFocused,
+      readText: readCurrentText,
+      insert(text) {
+        replaceText(text);
+        textInputRef.current?.focus();
+      },
+    });
     const surfacePresentation = resolveComposerSurfacePresentation(showOverlay);
 
     useEffect(() => {
@@ -2228,7 +2265,8 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
             textInputRef={assignTextInput}
             textInputStyle={textInputStyle}
             readOnlyTextStyle={readOnlyTextStyle}
-            placeholder={placeholder ?? t("composer.placeholders.fallback")}
+            placeholder={suggestion?.text ?? placeholder ?? t("composer.placeholders.fallback")}
+            onAcceptSuggestion={suggestion?.accept}
             accessibilityLabel={t(mode.accessibilityLabelKey)}
             onChangeText={handleInputChange}
             onFocus={handleInputFocus}
@@ -2263,6 +2301,7 @@ export const MessageInput = forwardRef<MessageInputRef, MessageInputProps>(
         assignTextInput,
         textInputStyle,
         readOnlyTextStyle,
+        suggestion,
         placeholder,
         t,
         mode.accessibilityLabelKey,
@@ -2532,6 +2571,12 @@ const styles = StyleSheet.create((theme: Theme) => ({
   textInputScrollWrapper: {
     flexShrink: 1,
     position: "relative",
+  },
+  acceptSuggestion: {
+    position: "absolute",
+    top: -theme.spacing[1],
+    right: 0,
+    paddingLeft: theme.spacing[2],
   },
   focusHintText: {
     position: "absolute",

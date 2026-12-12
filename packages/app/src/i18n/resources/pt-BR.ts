@@ -149,6 +149,7 @@ export const ptBR: TranslationResources = {
     },
   },
   composer: {
+    acceptSuggestion: "Aceitar sugestão",
     placeholders: {
       desktop: "Envie uma mensagem ao agente, marque @files ou use /commands e /skills",
       mobile: "Mensagem, @files, /commands",
@@ -3527,6 +3528,10 @@ export const ptBR: TranslationResources = {
           prompt: "Mensagem de retomada",
           edit: "Editar",
           editAccessibilityLabel: "Editar mensagem",
+        },
+        promptSuggestions: {
+          title: "Sugerir a próxima mensagem",
+          hint: "O Grok recebe trechos de conversas, inclusive de outros provedores. Suas ferramentas podem ler e alterar arquivos no diretório de trabalho da sessão sem pedir permissão.",
         },
         idleRuntimeCleanup: {
           title: "Liberar agentes ociosos",

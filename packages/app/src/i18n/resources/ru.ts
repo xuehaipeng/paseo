@@ -149,6 +149,7 @@ export const ru: TranslationResources = {
     },
   },
   composer: {
+    acceptSuggestion: "Принять предложение",
     placeholders: {
       desktop: "Напишите агенту сообщение, отметьте @files или используйте /commands и /skills.",
       mobile: "Сообщение,@files,/commands",
@@ -3542,6 +3543,10 @@ export const ru: TranslationResources = {
           prompt: "Сообщение для продолжения",
           edit: "Редактировать",
           editAccessibilityLabel: "Изменить сообщение",
+        },
+        promptSuggestions: {
+          title: "Предлагать следующий запрос",
+          hint: "Grok получает фрагменты диалогов, в том числе с другими провайдерами. Его инструменты могут читать и изменять файлы в рабочем каталоге сеанса без запроса разрешения.",
         },
         idleRuntimeCleanup: {
           title: "Освобождать неактивных агентов",

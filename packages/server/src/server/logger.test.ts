@@ -19,7 +19,7 @@ async function runLoggerFixture(source: string): Promise<{ stdout: string; stder
   await writeFile(
     runnerPath,
     `
-      import { createRootLogger } from ${JSON.stringify(loggerModuleUrl)};
+      import { createMetricsLogger, createRootLogger } from ${JSON.stringify(loggerModuleUrl)};
 
       ${source}
     `,
@@ -154,6 +154,20 @@ describe("loadConfig logger config", () => {
 });
 
 describe("createRootLogger", () => {
+  it("writes aggregate metrics to the daemon destination without identifying bindings", async () => {
+    const { stdout } = await runLoggerFixture(`
+      const logger = createRootLogger(undefined).child({agentId:"private",sessionId:"private"});
+      createMetricsLogger(logger).info({shown:1},"Prompt suggestion interactions");
+      logger.flush();
+    `);
+    expect(JSON.parse(stdout)).toEqual({
+      level: 30,
+      time: expect.any(Number),
+      shown: 1,
+      msg: "Prompt suggestion interactions",
+    });
+  });
+
   it("includes the daemon version in child logger entries", async () => {
     const paseoHome = await mkdtemp(path.join(tmpdir(), "paseo-logger-version-"));
 

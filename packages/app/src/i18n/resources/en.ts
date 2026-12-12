@@ -146,6 +146,7 @@ export const en = {
     },
   },
   composer: {
+    acceptSuggestion: "Accept suggestion",
     placeholders: {
       desktop: "Message the agent, tag @files, or use /commands and /skills",
       mobile: "Message, @files, /commands",
@@ -3638,6 +3639,10 @@ export const en = {
           prompt: "Resume prompt",
           edit: "Edit",
           editAccessibilityLabel: "Edit prompt",
+        },
+        promptSuggestions: {
+          title: "Suggest the next prompt",
+          hint: "Grok receives conversation excerpts, even from other providers. Its tools can read and modify files in the session’s working directory without asking for approval.",
         },
         idleRuntimeCleanup: {
           title: "Release idle agents",

@@ -23,6 +23,7 @@ import { AgentProfilesPage, type AgentProfilesBeforeLeaveGuard } from "@/agent-p
 import { AgentSkillsSection } from "@/agent-skills";
 import { AdaptiveModalSheet, type SheetHeader } from "@/components/adaptive-modal-sheet";
 import { PageLayout } from "@/components/page-layout";
+import { useMutation } from "@tanstack/react-query";
 import { SettingsCard, SettingsRow, SettingsSection } from "@/components/settings";
 import { FormTextInput } from "@/components/ui/form-field";
 import { Alert as InlineAlert } from "@/components/ui/alert";
@@ -387,14 +388,47 @@ export function HostUsagePage({ serverId }: { serverId: string }) {
   );
 }
 
+function PromptSuggestionsRow({ serverId }: { serverId: string }) {
+  const { t } = useTranslation();
+  const { config, patchConfig } = useDaemonConfig(serverId);
+  const mutation = useMutation({
+    mutationFn: async (enabled: boolean) => {
+      if (!(await patchConfig({ promptSuggestions: enabled }))) {
+        throw new Error(t("workspace.terminal.hostDisconnected"));
+      }
+    },
+  });
+  const title = t("settings.host.agents.promptSuggestions.title");
+  return (
+    <SettingsRow
+      label={title}
+      hint={t("settings.host.agents.promptSuggestions.hint")}
+      error={mutation.error?.message}
+    >
+      <Switch
+        value={config?.promptSuggestions === true}
+        onValueChange={mutation.mutate}
+        disabled={mutation.isPending}
+        accessibilityLabel={title}
+        testID="host-page-prompt-suggestions-switch"
+      />
+    </SettingsRow>
+  );
+}
+
 function HostAgentRuntimeSection({ serverId }: { serverId: string }) {
   const { t } = useTranslation();
   const isConnected = useHostRuntimeIsConnected(serverId);
   const supportsResume = useHostFeature(serverId, "resumeOnStartupSetting");
   const supportsIdleCleanup = useHostFeature(serverId, "idleRuntimeCleanupSetting");
+  const supportsSuggestions = useHostFeature(serverId, "promptSuggestions");
   const { config } = useDaemonConfig(serverId);
 
-  if (!isConnected || !config || (!supportsResume && !supportsIdleCleanup)) {
+  if (
+    !isConnected ||
+    !config ||
+    (!supportsResume && !supportsIdleCleanup && !supportsSuggestions)
+  ) {
     return null;
   }
 
@@ -403,6 +437,7 @@ function HostAgentRuntimeSection({ serverId }: { serverId: string }) {
       <SettingsCard>
         {supportsResume ? <RestartRecoveryRow serverId={serverId} /> : null}
         {supportsIdleCleanup ? <IdleRuntimeCleanupRow serverId={serverId} /> : null}
+        {supportsSuggestions ? <PromptSuggestionsRow serverId={serverId} /> : null}
       </SettingsCard>
     </SettingsSection>
   );

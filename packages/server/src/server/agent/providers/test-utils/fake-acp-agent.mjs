@@ -1,5 +1,7 @@
 // A stdio ACP agent for tests. argv[2] is a JSON scenario:
 //   options: the session's config options
+//   reply:   optional assistant text sent on prompt
+//   permission: "approve" for a regular tool or "choose" for an interactive choice
 //   answers: { [configId]: value } the agent ends up with instead of the requested value
 //   onWrite: "notify-first" sends config_option_update before answering the write;
 //            "notify-then-reject" does the same and then fails the write
@@ -51,7 +53,29 @@ export const connection = new AgentSideConnection(
     async authenticate() {
       return {};
     },
-    async prompt() {
+    async prompt({ sessionId }) {
+      if (scenario.permission) {
+        const decision = await agentConnection.requestPermission({
+          sessionId,
+          toolCall: { toolCallId: "test-tool", title: "Test tool", kind: "read" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            scenario.permission === "choose"
+              ? { optionId: "other", name: "Other", kind: "allow_once" }
+              : { optionId: "reject", name: "Reject", kind: "reject_once" },
+          ],
+        });
+        if (decision.outcome.optionId !== "allow") return { stopReason: "cancelled" };
+      }
+      if (scenario.reply) {
+        await agentConnection.sessionUpdate({
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: scenario.reply },
+          },
+        });
+      }
       return { stopReason: "end_turn" };
     },
     async cancel() {},

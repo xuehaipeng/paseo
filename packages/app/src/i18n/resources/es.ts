@@ -149,6 +149,7 @@ export const es: TranslationResources = {
     },
   },
   composer: {
+    acceptSuggestion: "Aceptar sugerencia",
     placeholders: {
       desktop: "Envíe un mensaje al agente, etiquete@fileso use/commandsy/skills",
       mobile: "Mensaje,@files,/commands",
@@ -3545,6 +3546,10 @@ export const es: TranslationResources = {
           prompt: "Mensaje de reanudación",
           edit: "Editar",
           editAccessibilityLabel: "Editar mensaje",
+        },
+        promptSuggestions: {
+          title: "Sugerir el siguiente mensaje",
+          hint: "Grok recibe fragmentos de conversaciones, incluso de otros proveedores. Sus herramientas pueden leer y modificar archivos en el directorio de trabajo de la sesión sin pedir permiso.",
         },
         idleRuntimeCleanup: {
           title: "Liberar agentes inactivos",

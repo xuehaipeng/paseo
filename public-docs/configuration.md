@@ -97,6 +97,24 @@ Agent providers, both the first-class ones Paseo ships with and custom entries y
 
 See [Providers](/docs/providers) for the mental model and [Supported providers](/docs/supported-providers) for the full list of agents Paseo can launch. For pointing Claude at Anthropic-compatible endpoints (Z.AI, Alibaba/Qwen), multiple profiles, custom binaries, ACP agents, and the `additionalModels` merge behavior, see [Custom providers](/docs/custom-providers). The full field reference lives on GitHub at [docs/custom-providers.md](https://github.com/getpaseo/paseo/blob/main/docs/custom-providers.md).
 
+## Next prompt suggestions
+
+Add Grok from the host’s provider catalog and sign in to Grok Build CLI on that host.
+Turn on **Suggest the next prompt** under **Settings → Host → Daemon**, or set
+`agents.promptSuggestions` to `true` in the host config. It defaults to off.
+
+**Grok receives conversation excerpts even when you use another provider.** Its tools can
+read and modify files in the session’s working directory without asking for approval.
+Each generation uses the host’s Grok account. Paseo requests Claude Opus 5.5 with medium
+reasoning and fast mode. If Grok cannot confirm those settings, Paseo skips the suggestion.
+
+After a reply, tap the accept button or press Tab in the focused empty composer.
+Edit the draft and send it when ready. Type your own message or press Escape to dismiss.
+Turning the setting off clears outstanding suggestions on that host.
+
+The host records display time, counts, acceptance rate and available token usage in
+`daemon.log`. The metrics contain no conversation text or identifiers.
+
 ## Idle runtimes
 
 Paseo releases resumable idle agent processes after one hour when its daemon baseline allows

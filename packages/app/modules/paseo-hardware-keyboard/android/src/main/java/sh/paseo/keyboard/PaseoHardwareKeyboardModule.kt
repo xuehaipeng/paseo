@@ -69,7 +69,8 @@ internal object HardwareKeyboard {
       "phase" to if (event.action == KeyEvent.ACTION_UP) "up" else "down"
     ))
     if (event.action == KeyEvent.ACTION_UP) return consumedPresses.remove(event.keyCode)
-    val overlayOwnsKey = key != "Dead" && key in overlayKeys && !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed && !composing
+    val overlayOwnsKey = key != "Dead" && key in overlayKeys &&
+      (key != "Tab" || !event.isShiftPressed) && !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed && !composing
     // Without this the hidden input consumes the arrows as caret movement and
     // its next text change stops being a plain append. Modifiers stay
     // forwarded: Alt/Shift+arrow are terminal editing keys.
@@ -185,7 +186,7 @@ class PaseoHardwareKeyboardModule : Module(), ExtraWindowEventListener, InputMan
     }
     Function("getHardwareKeyboardPresent") { keyboardPresent() }
     Function("setOverlayKeys") { keys: List<String> ->
-      HardwareKeyboard.overlayKeys = keys.filter { it in setOf("Escape", "Enter", "ArrowUp", "ArrowDown") }.toSet()
+      HardwareKeyboard.overlayKeys = keys.filter { it in setOf("Escape", "Enter", "ArrowUp", "ArrowDown", "Tab") }.toSet()
     }
   }
   internal fun emit(event: Map<String, Any>) { sendEvent("onHardwareKeyboardShortcut", event) }

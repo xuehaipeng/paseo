@@ -623,6 +623,7 @@ export type ResolvedDaemonSettings = Pick<
   | "relayRequireProtectedSecurity"
   | "appBaseUrl"
   | "idleRuntimeCleanup"
+  | "promptSuggestions"
   | "resumeOnStartup"
   | "resumePrompt"
   | "providerCatalogRefreshTimeoutMs"
@@ -711,8 +712,7 @@ export function resolveReloadableConfig(
     plugins: persisted.plugins,
     relayEnabled: relay.enabled,
     relayRequireProtectedSecurity: relay.requireProtectedSecurity,
-    idleRuntimeCleanup: persisted.agents?.idleRuntimeCleanup ?? true,
-    ...resolveRestartRecoveryConfig(persisted.agents),
+    ...resolveAgentRuntimeConfig(persisted.agents),
     providerCatalogRefreshTimeoutMs: persisted.agents?.catalogRefreshTimeoutMs,
     metadataGeneration: persisted.agents?.metadataGeneration,
     providerOverrides: extractProviderOverrides(
@@ -856,8 +856,10 @@ function resolveSpeechOverrideControlledPaths(
   return paths;
 }
 
-function resolveRestartRecoveryConfig(agents: PersistedConfig["agents"]) {
+function resolveAgentRuntimeConfig(agents: PersistedConfig["agents"]) {
   return {
+    idleRuntimeCleanup: agents?.idleRuntimeCleanup ?? true,
+    promptSuggestions: agents?.promptSuggestions === true,
     resumeOnStartup: agents?.resumeOnStartup ?? false,
     resumePrompt: agents?.resumePrompt ?? "Resume working.",
   };

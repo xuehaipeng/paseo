@@ -148,6 +148,7 @@ export const ar: TranslationResources = {
     },
   },
   composer: {
+    acceptSuggestion: "قبول الاقتراح",
     placeholders: {
       desktop: "أرسل رسالة إلى الوكيل أو ضع علامة على @files أو استخدم /commands و /skills",
       mobile: "الرسالة، @files ، /commands",
@@ -3527,6 +3528,10 @@ export const ar: TranslationResources = {
           prompt: "طلب الاستئناف",
           edit: "تحرير",
           editAccessibilityLabel: "تعديل الطلب",
+        },
+        promptSuggestions: {
+          title: "اقتراح الرسالة التالية",
+          hint: "يتلقى Grok مقتطفات من المحادثات حتى مع مزوّدين آخرين. يمكن لأدواته قراءة الملفات وتعديلها في مجلد عمل الجلسة دون طلب الموافقة.",
         },
         idleRuntimeCleanup: {
           title: "تحرير الوكلاء الخاملين",

@@ -192,6 +192,14 @@ export function createRootLogger(
   return logger.child({ daemonVersion: resolveDaemonVersion() });
 }
 
+/** Pino child loggers inherit the machine name and all parent bindings. Share only the destination. */
+export function createMetricsLogger(parent: pino.Logger): pino.Logger {
+  const destination = (
+    parent as pino.Logger & { [pino.symbols.streamSym]: pino.DestinationStream }
+  )[pino.symbols.streamSym];
+  return pino({ level: parent.level, base: null }, destination);
+}
+
 export function createChildLogger(parent: pino.Logger, name: string): pino.Logger {
   return parent.child({ name });
 }

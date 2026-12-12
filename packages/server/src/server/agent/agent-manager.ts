@@ -563,6 +563,7 @@ type ProviderEnabledMap = Partial<Record<AgentProvider, ProviderEnabledFlag>>;
 type ProviderClientMap = Partial<Record<AgentProvider, AgentClient>>;
 
 export interface CreateAgentOptions {
+  signal?: AbortSignal;
   /** Runtime-only intent from an interactive user-session boundary. */
   approveProjectResources?: boolean;
   labels?: Record<string, string>;
@@ -613,6 +614,8 @@ export type ActiveTurnSteerDispatchResult =
   | { status: "replaced"; iterator: AsyncGenerator<AgentStreamEvent> };
 
 export interface AgentPromptSubmissionOptions extends AgentRunOptions {
+  /** Recheck a short-lived internal request after asynchronous prompt preparation. */
+  beforeSubmit?: () => void;
   /** Daemon timeline metadata for uploaded image attachments; never forwarded to providers. */
   uploadedImages?: readonly UploadedImage[];
   /** Per-message uploaded images for multi-row queued batches so images never leak across rows. */
@@ -657,9 +660,13 @@ function formatSubmittedTimelineItem(input: {
   };
 }
 
-function toProviderRunOptions(options?: AgentPromptSubmissionOptions): AgentRunOptions | undefined {
+function prepareProviderRunOptions(
+  options?: AgentPromptSubmissionOptions,
+): AgentRunOptions | undefined {
   if (!options) return undefined;
+  options.beforeSubmit?.();
   const {
+    beforeSubmit: _beforeSubmit,
     uploadedImages: _,
     uploadedImagesByMessageId: _byMsg,
     publishPromptBeforeTurnStart: _publishBefore,
@@ -2497,6 +2504,7 @@ export class AgentManager {
     const providerLaunchConfig = this.resolveProviderLaunchConfig(launchConfig, launchContext);
     const createOptions = this.buildCreateSessionOptions(storedConfig, options);
     const launchedOptions = this.launchOptionsFor({ client, own: storedConfig.providerOptions });
+    options.signal?.throwIfAborted();
     const session = await client.createSession(providerLaunchConfig, launchContext, createOptions);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
     const agent = await this.registerSession(session, storedConfig, resolvedAgentId, {
@@ -2520,10 +2528,15 @@ export class AgentManager {
 
   private buildCreateSessionOptions(
     config: AgentSessionConfig,
-    { background, persistSession }: Pick<CreateAgentOptions, "background" | "persistSession">,
+    {
+      background,
+      persistSession,
+      signal,
+    }: Pick<CreateAgentOptions, "background" | "persistSession" | "signal">,
   ): AgentCreateSessionOptions | undefined {
     if (config.provider === "claude" && !config.internal && !background && persistSession !== false)
       return { sharedClaude: true, persistSession };
+    if (signal) return { persistSession, signal };
     return persistSession === undefined ? undefined : { persistSession };
   }
 
@@ -5276,7 +5289,10 @@ export class AgentManager {
       await this.settleOpenRewind(agent, { judge: false });
       effectivePrompt = await this.maybeAttachEmptySegmentHandoff(agent, prompt);
       this.trackPendingSubmittedPrompt(options, effectivePrompt);
-      const result = await agent.session.startTurn(effectivePrompt, toProviderRunOptions(options));
+      const result = await agent.session.startTurn(
+        effectivePrompt,
+        prepareProviderRunOptions(options),
+      );
       if (pendingRun.settled) {
         this.clearPendingSubmittedPrompt(options);
         throw new Error(`Agent ${agentId} run was canceled before its turn started`);

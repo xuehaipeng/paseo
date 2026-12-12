@@ -323,6 +323,7 @@ export const MutableDaemonConfigSchema = z
     metadataGeneration: MutableMetadataGenerationConfigSchema.default({ providers: [] }),
     autoArchiveAfterMerge: z.boolean().default(false),
     enableTerminalAgentHooks: z.boolean().default(false),
+    promptSuggestions: z.boolean().optional(),
     // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, keep optional while old daemons are supported.
     // Persisted host-wide value, applied live by the daemon.
     idleRuntimeCleanup: z.boolean().optional(),
@@ -358,6 +359,7 @@ export const MutableDaemonConfigPatchSchema = z
     metadataGeneration: MutableMetadataGenerationConfigPatchSchema.optional(),
     autoArchiveAfterMerge: z.boolean().optional(),
     enableTerminalAgentHooks: z.boolean().optional(),
+    promptSuggestions: z.boolean().optional(),
     idleRuntimeCleanup: z.boolean().optional(),
     resumeOnStartup: z.boolean().optional(),
     resumePrompt: z.string().optional(),
@@ -2455,6 +2457,20 @@ export const SetAgentTimelineSubscriptionRequestMessageSchema = z.object({
   cursors: z.record(z.string(), AgentTimelineCursorSchema).optional(),
 });
 
+const SuggestPromptRequestSchema = z.object({
+  type: z.literal("agent.prompt_suggestion.generate.request"),
+  agentId: z.string(),
+  turnId: z.string(),
+  requestId: z.string(),
+});
+
+const ReportSuggestionRequestSchema = z.object({
+  type: z.literal("agent.prompt_suggestion.report.request"),
+  event: z.enum(["shown", "accepted", "dismissed"]),
+  displayMs: z.number().int().nonnegative().optional(),
+  requestId: z.string(),
+});
+
 export const AgentForkContextRequestMessageSchema = z.object({
   type: z.literal("agent.fork_context.request"),
   agentId: z.string(),
@@ -4083,6 +4099,8 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   AgentQueuePromoteRequestMessageSchema,
   ProviderSubagentTimelineRequestMessageSchema,
   SetAgentTimelineSubscriptionRequestMessageSchema,
+  SuggestPromptRequestSchema,
+  ReportSuggestionRequestSchema,
   AgentForkContextRequestMessageSchema,
   SetAgentModeRequestMessageSchema,
   SetAgentModelRequestMessageSchema,
@@ -4507,6 +4525,8 @@ export const ServerInfoStatusPayloadSchema = z
         skillManagement: z.boolean().optional(),
         // COMPAT(idleRuntimeCleanupSetting): added in v0.13.0, remove gate after 2027-04-26.
         idleRuntimeCleanupSetting: z.boolean().optional(),
+        // COMPAT(promptSuggestions): added after v0.21.1, remove gate after 2027-06-12.
+        promptSuggestions: z.boolean().optional(),
         // COMPAT(restartRecovery): added in v0.14.0, remove gate after 2027-04-28.
         resumeOnStartupSetting: z.boolean().optional(),
         // COMPAT(metadataGenerationInstructions): added in v0.18.0, remove gate after 2027-06-01.
@@ -5968,6 +5988,16 @@ export const AgentAttentionRequiredMessageSchema = z.object({
       })
       .optional(),
   }),
+});
+
+const SuggestPromptResponseSchema = z.object({
+  type: z.literal("agent.prompt_suggestion.generate.response"),
+  payload: z.object({ requestId: z.string(), suggestion: z.string().nullable() }),
+});
+
+const ReportSuggestionResponseSchema = z.object({
+  type: z.literal("agent.prompt_suggestion.report.response"),
+  payload: z.object({ requestId: z.string() }),
 });
 
 export const AgentForkContextResponseMessageSchema = z.object({
@@ -8547,6 +8577,8 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   AgentQueueUpdateMessageSchema,
   SetAgentTimelineSubscriptionResponseMessageSchema,
   AgentAttentionRequiredMessageSchema,
+  SuggestPromptResponseSchema,
+  ReportSuggestionResponseSchema,
   AgentForkContextResponseMessageSchema,
   CancelAgentResponseMessageSchema,
   ClearAgentAttentionResponseMessageSchema,

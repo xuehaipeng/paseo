@@ -260,6 +260,7 @@ export interface SteerActiveTurnOptions extends AgentSteerOptions {
 export interface AgentUsage {
   inputTokens?: number;
   cachedInputTokens?: number;
+  cacheWriteTokens?: number;
   outputTokens?: number;
   totalCostUsd?: number;
   contextWindowMaxTokens?: number;
@@ -804,6 +805,8 @@ export interface AgentLaunchContext {
 }
 
 export interface AgentCreateSessionOptions {
+  /** Cancel startup before a session is registered. */
+  signal?: AbortSignal;
   /** Arm native handoff for a durable, user-facing built-in Claude conversation. */
   sharedClaude?: boolean;
   /**
@@ -875,6 +878,12 @@ export interface AgentSession {
    * before the agent is published.
    */
   readonly openOptionsPatch?: Record<string, unknown>;
+  /** Values explicitly reported by the provider, without inferred or requested defaults. */
+  readonly reportedSelection?: {
+    model: string | null;
+    thinkingOptionId: string | null;
+    features: Record<string, string>;
+  };
   /** New provider-owned rows to commit on registration. streamHistory must also
    * replay them at their original timestamps; restored sessions omit old rows. */
   readonly initialTimeline?: ImportedTimelineEntry[];
