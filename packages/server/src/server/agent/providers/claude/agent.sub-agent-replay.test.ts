@@ -446,6 +446,75 @@ describe("ClaudeAgentSession persisted subagent replay", () => {
     });
   });
 
+  test("keeps quoted peer messages as prompts and ignores unverified delivery metadata", async () => {
+    const quoted = '<agent-message from="reviewer">Check again</agent-message>';
+    const user = { type: "user", message: { role: "user", content: quoted } };
+    writeParentSession([
+      JSON.stringify({ ...user, uuid: "human" }),
+      JSON.stringify({
+        ...user,
+        uuid: "unattributed",
+        isMeta: true,
+        origin: { kind: "peer", name: "reviewer", body: "untrusted" },
+      }),
+      JSON.stringify({ ...user, uuid: "root", isMeta: true, origin: { kind: "coordinator" } }),
+      JSON.stringify({
+        ...user,
+        uuid: "reminder",
+        isMeta: true,
+        origin: { kind: "other", senderTaskId: AGENT_ID, body: "skip" },
+      }),
+    ]);
+    const timeline = (await replayEvents()).flatMap((e) => (e.type === "timeline" ? [e.item] : []));
+    expect(timeline).toMatchObject([{ type: "user_message", messageId: "human", text: quoted }]);
+  });
+
+  function assertResumedConversation(events: AgentStreamEvent[]) {
+    const parent = events.flatMap((e) => (e.type === "timeline" ? [e.item] : []));
+    const children = events.flatMap((e) => (e.type === "provider_subagent" ? [e.event] : []));
+    const direct = children.flatMap((e) =>
+      e.type === "timeline" && e.id === TOOL_USE_ID ? [e.item] : [],
+    );
+    expect(direct.filter((item) => item.type === "user_message")).toMatchObject([
+      { text: "Review this", messageId: "launch" },
+      { text: "Check again", messageId: "follow-up" },
+    ]);
+    expect(direct.at(-1)).toMatchObject({ type: "assistant_message", text: "Checked twice" });
+    expect(children).toContainEqual(
+      expect.objectContaining({
+        type: "upsert",
+        id: "toolu_inner",
+        parentSubagentId: TOOL_USE_ID,
+      }),
+    );
+    expect(
+      children
+        .filter((e) => e.type === "upsert" && e.status === "completed")
+        .map((e) => e.id)
+        .sort(),
+    ).toEqual([TOOL_USE_ID, "toolu_inner"].sort());
+    expect(
+      direct.filter((item) => item.type === "tool_call" && item.name === "agent_message"),
+    ).toMatchObject([
+      { metadata: { senderTaskId: "inner" }, detail: { label: "checker", text: "Looks good" } },
+    ]);
+    expect(
+      parent.filter((item) => item.type === "tool_call" && item.name === "agent_message"),
+    ).toMatchObject([
+      {
+        metadata: { senderTaskId: AGENT_ID },
+        detail: { label: "reviewer", text: "Ready for review" },
+      },
+    ]);
+    expect(
+      parent.some(
+        (item) =>
+          item.type === "user_message" ||
+          (item.type === "tool_call" && item.name === "task_notification"),
+      ),
+    ).toBe(false);
+  }
+
   describe("a background subagent", () => {
     // Shapes recorded from Claude Code 2.1.x: the launch returns at once with an async result,
     // and a child stopped by an interrupt ends on the interrupt placeholder, not an end_turn.
@@ -953,6 +1022,198 @@ describe("ClaudeAgentSession persisted subagent replay", () => {
         }
       },
     );
+
+    test("restores peer messages and the coordinator's resumed turn to their original owners", async () => {
+      const peer = (from: string, senderTaskId: string, body: string) => ({
+        kind: "peer",
+        from,
+        senderTaskId,
+        name: from,
+        body,
+      });
+      const resumeId = "toolu_resume";
+      const subagentDir = writeParentSession([
+        ...backgroundLaunch({ name: "reviewer" }),
+        JSON.stringify({
+          type: "user",
+          uuid: "peer-message",
+          isMeta: true,
+          origin: peer("reviewer", AGENT_ID, "Ready for review"),
+          message: { role: "user", content: "Claude's delivery instructions" },
+        }),
+        taskNotification({ status: "completed" }),
+        parentEntry([
+          {
+            type: "tool_use",
+            id: resumeId,
+            name: "SendMessage",
+            input: { to: "reviewer", message: "Check again" },
+          },
+        ]),
+        JSON.stringify({
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: resumeId, content: "Resuming reviewer" }],
+          },
+          toolUseResult: { success: true, resumedAgentId: AGENT_ID },
+        }),
+        taskNotification({ status: "completed" }).replace(TOOL_USE_ID, resumeId),
+      ]);
+      const child = (entry: Record<string, unknown>) =>
+        JSON.stringify({
+          isSidechain: true,
+          agentId: AGENT_ID,
+          ...entry,
+        });
+      writeSubagent({
+        subagentDir,
+        meta: JSON.stringify({ toolUseId: TOOL_USE_ID }),
+        sidechainLines: [
+          child({
+            type: "user",
+            uuid: "launch",
+            message: { role: "user", content: "Review this" },
+          }),
+          child({
+            type: "assistant",
+            message: {
+              role: "assistant",
+              content: [
+                { type: "tool_use", id: "toolu_inner", name: "Agent", input: { name: "checker" } },
+              ],
+            },
+          }),
+          child({
+            type: "attachment",
+            uuid: "attachment",
+            attachment: {
+              type: "queued_command",
+              isMeta: true,
+              source_uuid: "nested-message",
+              origin: peer("checker", "inner", "Looks good"),
+              prompt: "Native message envelope",
+            },
+          }),
+          sidechainEntry({ stopReason: "end_turn" }),
+          child({
+            type: "user",
+            uuid: "follow-up",
+            isMeta: true,
+            origin: { kind: "coordinator" },
+            message: {
+              role: "user",
+              content:
+                "The coordinator sent a message while you were working:\nCheck again\n\nAddress this before completing your current task.",
+            },
+          }),
+          child({
+            type: "assistant",
+            message: {
+              role: "assistant",
+              stop_reason: "end_turn",
+              content: [{ type: "text", text: "Checked twice" }],
+            },
+          }),
+        ],
+      });
+      writeSubagent({
+        subagentDir,
+        agentId: "inner",
+        meta: JSON.stringify({ toolUseId: "toolu_inner" }),
+        sidechainLines: [sidechainEntry({ agentId: "inner", stopReason: "end_turn" })],
+      });
+      assertResumedConversation(await replayEvents());
+    });
+
+    test("attributes a nested resume's root notification to its original task", async () => {
+      const inner = "toolu_grandchild";
+      const resume = "toolu_retry";
+      const subagentDir = writeParentSession([
+        ...backgroundLaunch(),
+        taskNotification({ status: "failed", taskIds: ["nested"] }).replace(TOOL_USE_ID, resume),
+      ]);
+      const tool = (name: string, id: string, input: Record<string, string>) =>
+        JSON.stringify({
+          type: "assistant",
+          isSidechain: true,
+          agentId: AGENT_ID,
+          message: { role: "assistant", content: [{ type: "tool_use", id, name, input }] },
+        });
+      writeSubagent({
+        subagentDir,
+        meta: JSON.stringify({ toolUseId: TOOL_USE_ID }),
+        sidechainLines: [
+          tool("Agent", inner, { name: "check" }),
+          tool("SendMessage", resume, { to: "nested", message: "Follow up" }),
+          sidechainEntry({ stopReason: "end_turn" }),
+        ],
+      });
+      writeSubagent({
+        subagentDir,
+        agentId: "nested",
+        meta: JSON.stringify({ toolUseId: inner }),
+        sidechainLines: [
+          sidechainEntry({ agentId: "nested", stopReason: "end_turn" }),
+          JSON.stringify({
+            type: "user",
+            isSidechain: true,
+            agentId: "nested",
+            isMeta: true,
+            uuid: "nested-retry",
+            origin: { kind: "peer", senderTaskId: AGENT_ID, from: "reviewer", body: "Follow up" },
+            message: { role: "user", content: "Internal delivery" },
+          }),
+        ],
+      });
+      const events = await replayDescriptors();
+      expect(upserts(events)).toContainEqual(
+        expect.objectContaining({ id: inner, status: "failed" }),
+      );
+      for (const { event } of events) {
+        if (event.type !== "timeline" || event.item.type !== "tool_call") continue;
+        expect(event.item.name).not.toBe("task_notification");
+        if (event.item.name === "agent_message")
+          expect(event).toMatchObject({
+            id: inner,
+            item: { callId: "claude-peer-turn:nested-retry" },
+          });
+      }
+    });
+
+    test("a successful resume invalidates the previous completion until the new reply finishes", async () => {
+      writeSession({
+        parentLines: [
+          ...backgroundLaunch(),
+          taskNotification({ status: "completed" }),
+          parentEntry([
+            {
+              type: "tool_use",
+              id: "retry",
+              name: "SendMessage",
+              input: { to: AGENT_ID, message: "Again" },
+            },
+          ]),
+          JSON.stringify({
+            type: "user",
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: "retry", content: "Resuming" }],
+            },
+            toolUseResult: { success: true, resumedAgentId: AGENT_ID },
+          }),
+        ],
+        meta: JSON.stringify({ toolUseId: TOOL_USE_ID }),
+        sidechainLines: [
+          sidechainEntry({ stopReason: "end_turn" }),
+          sidechainEntry({ stopReason: "tool_use" }),
+        ],
+      });
+      expect(upserts(await replayDescriptors()).at(-1)).toMatchObject({
+        id: TOOL_USE_ID,
+        status: "running",
+      });
+    });
 
     test("completes a child resumed by name through SendMessage after a recorded stop", async () => {
       const name = "probe-sleeper";

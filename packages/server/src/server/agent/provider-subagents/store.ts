@@ -223,8 +223,9 @@ export class ProviderSubagentStore {
       groups.set(event.id, group);
     }
     for (const [subagentId, group] of groups) {
-      const last = group.findLast((e) => e.type === "upsert");
-      if (last?.status === "running") continue;
+      // A subtitle update alone does not finish a resumed child.
+      const last = group.findLast((e) => e.type === "upsert" && e.status !== undefined);
+      if (last?.type !== "upsert" || last.status === "running") continue;
       const entries = group.flatMap((e) =>
         e.type === "timeline" ? [{ provider: "claude", item: e.item, timestamp: e.timestamp }] : [],
       );
@@ -243,10 +244,8 @@ export class ProviderSubagentStore {
           row,
           epoch,
         });
-      if (last) {
-        const update = await this.apply(parentAgentId, "claude", last);
-        if (update) updates.push(update);
-      }
+      const update = await this.apply(parentAgentId, "claude", last);
+      if (update) updates.push(update);
     }
     return updates;
   }

@@ -70,7 +70,7 @@ import {
   ClaudeTaskProtocolSource,
   type ClaudeHookObservationInput,
 } from "./subagents/live-source.js";
-import { observeReplaySubagents, type ClaudeReplayParentFacts } from "./subagents/replay-source.js";
+import { observeReplaySubagents } from "./subagents/replay-source.js";
 import { mapTaskStatus } from "./subagents/task-status.js";
 import type { ProviderSubagentStatus } from "../../provider-subagents/store.js";
 import { foldSubagentObservations, type SubagentObservation } from "./subagents/observation.js";
@@ -6678,6 +6678,7 @@ class ClaudeAgentSession implements AgentSession {
         parentFacts: await readClaudeReplayParentFacts(
           subagent.entries,
           sidecarToolCallIdsByTaskId,
+          parentFacts.notifications,
         ),
       });
     }
@@ -6701,6 +6702,13 @@ class ClaudeAgentSession implements AgentSession {
         .filter((observation) => observation.kind === "declared")
         .map((observation) => observation.id),
     );
+    // A resumed task completes under the SendMessage tool id. Its original
+    // descriptor already carries that outcome, just as it does on the live stream.
+    for (const facts of [parentFacts, ...subagents.map((child) => child.parentFacts)]) {
+      for (const [resumeId, launchId] of facts.completedResumes) {
+        if (restoredProviderSubagentIds.has(launchId)) restoredProviderSubagentIds.add(resumeId);
+      }
+    }
     const replay = {
       restoredIds: restoredProviderSubagentIds,
       toolOwners: subagentReplay.toolOwners,
@@ -7583,7 +7591,10 @@ interface ClaudeReplayOutcome {
 async function readClaudeReplayParentFacts(
   entries: Iterable<ClaudeHistoryEntry> | AsyncIterable<ClaudeHistoryEntry>,
   sidecarToolCallIdsByTaskId: ReadonlyMap<string, string>,
-): Promise<ClaudeReplayParentFacts> {
+  rootNotifications?: ReadonlyMap<string, ClaudeReplayNotificationOutcome>,
+) {
+  const notifications = new Map<string, ClaudeReplayNotificationOutcome>();
+  const completedResumes = new Map<string, string>();
   const toolCalls = new Map<string, { title?: string; description?: string }>();
   const linksByAgentId = new Map<string, { toolCallId: string }>();
   const resumeTargetsByToolCallId = new Map<string, string>();
@@ -7605,14 +7616,23 @@ async function readClaudeReplayParentFacts(
       resolveLaunchToolCallId,
     );
     for (const notificationOutcome of notificationOutcomes) {
+      if (!rootNotifications && notificationOutcome.taskId && !notificationOutcome.resumeToolCallId)
+        notifications.set(notificationOutcome.toolCallId, notificationOutcome);
+      if (notificationOutcome.resumeToolCallId) {
+        completedResumes.set(notificationOutcome.resumeToolCallId, notificationOutcome.toolCallId);
+      }
       recordClaudeReplayOutcome({
         outcomes,
         latestResumeByTaskId,
         notification: notificationOutcome,
       });
     }
-    const content = toObjectRecord(entry.message)?.content;
-    if (!Array.isArray(content)) continue;
+    collectTaskCalls(entry);
+  }
+
+  function collectTaskCalls(entry: ClaudeHistoryEntry) {
+    const content = entry.message?.content;
+    if (!Array.isArray(content)) return;
     for (const value of content) {
       const block = toObjectRecord(value);
       const declaration = readClaudeReplayTaskDeclaration(entry.type, block);
@@ -7630,28 +7650,47 @@ async function readClaudeReplayParentFacts(
       if (resumedTaskId && resumeTargetsByToolCallId.has(block.tool_use_id)) {
         resumeTargetsByToolCallId.set(block.tool_use_id, resumedTaskId);
         latestResumeByTaskId.set(resumedTaskId, block.tool_use_id);
+        const launch = resolveLaunchToolCallId(resumedTaskId);
+        if (launch) outcomes.delete(launch);
       }
       if (result?.status !== "async_launched")
         outcomes.set(block.tool_use_id, {
           status: block.is_error === true ? "failed" : "completed",
         });
       if (!toolCalls.has(block.tool_use_id)) continue;
-      const agentId = readLegacyClaudeSubagentId(block.content);
+      const agentId =
+        readNonEmptyString(result?.agentId) ?? readLegacyClaudeSubagentId(block.content);
       if (agentId)
         linksByAgentId.set(agentId, {
           toolCallId: block.tool_use_id,
         });
     }
   }
+  // A child can use SendMessage to resume its own child. The tool call
+  // lives in the sender's transcript but Claude notifies the root session.
+  if (rootNotifications) {
+    for (const [resumeId, taskId] of resumeTargetsByToolCallId) {
+      const notification = rootNotifications.get(resumeId);
+      const launch = resolveLaunchToolCallId(taskId);
+      if (!launch || notification?.taskId !== taskId) continue;
+      completedResumes.set(resumeId, launch);
+      const latest = latestResumeByTaskId.get(taskId);
+      if (!latest || latest === resumeId)
+        outcomes.set(launch, { status: notification.status, resumeToolCallId: resumeId });
+    }
+  }
   return {
     toolCalls,
     linksByAgentId,
+    notifications,
+    completedResumes,
     outcomesByToolCallId: new Map([...outcomes].filter(([id]) => toolCalls.has(id))),
   };
 }
 
 type ClaudeReplayNotificationOutcome = ClaudeReplayOutcome & {
   toolCallId: string;
+  taskId?: string;
   restartTaskId?: string;
 };
 
@@ -7697,6 +7736,7 @@ function* readClaudeReplayNotificationOutcomes(
       taskId && taskId === notification.taskIds[0] ? resolveLaunchToolCallId(taskId) : undefined;
     yield {
       toolCallId: launchToolCallId ?? notification.toolUseId,
+      taskId: notification.taskIds[0],
       status,
       resumeToolCallId: launchToolCallId ? notification.toolUseId : undefined,
     };
@@ -7827,6 +7867,63 @@ function readGoalAcknowledgement(entry: ClaudeHistoryEntry): AgentTimelineItem |
   };
 }
 
+// Claude Code 2.1.346 records SendMessage deliveries as metadata. Only the
+// structured origin distinguishes them from reminders and user-quoted messages.
+function readClaudeDelivery(entry: ClaudeHistoryEntry): AgentTimelineItem | null {
+  return readClaudeAgentMessage(entry) ?? readSteeredPromptHistoryItem(entry);
+}
+
+function readClaudeAgentMessage(entry: ClaudeHistoryEntry): AgentTimelineItem | null {
+  const attachment = entry.type === "attachment" ? toObjectRecord(entry.attachment) : undefined;
+  if (entry.type !== "user" && attachment?.type !== "queued_command") return null;
+  const delivery = attachment ?? entry;
+  if (delivery.isMeta !== true) return null;
+  const origin = toObjectRecord(delivery.origin);
+  const id = readNonEmptyString(attachment?.source_uuid) ?? readNonEmptyString(entry.uuid);
+  if (!origin || !id) return null;
+  if (origin.kind === "coordinator") return readCoordinatorPrompt(entry, id);
+  if (origin.kind !== "peer") return null;
+  // A queued attachment lands inside a turn. A standalone peer delivery
+  // can start a fresh turn in a child resumed by its parent.
+  const prefix =
+    entry.type === "user" && entry.isSidechain === true ? "claude-peer-turn:" : "claude-peer:";
+  return peerMessageCard(origin, prefix + id);
+}
+
+function readCoordinatorPrompt(entry: ClaudeHistoryEntry, id: string): AgentTimelineItem | null {
+  if (entry.type !== "user" || entry.isSidechain !== true) return null;
+  const content = entry.message?.content;
+  const prefix = "The coordinator sent a message while you were working:\n";
+  const suffix = "\n\nAddress this before completing your current task.";
+  if (typeof content !== "string" || !content.startsWith(prefix) || !content.endsWith(suffix))
+    return null;
+  // Match task_started.prompt on the live child. This is a new turn boundary
+  // for child reconciliation even when the parent has no new user prompt.
+  const text = content.slice(prefix.length, -suffix.length).trim();
+  return text ? { type: "user_message", text, messageId: id } : null;
+}
+
+function peerMessageCard(
+  origin: Record<string, unknown>,
+  callId: string,
+): AgentTimelineItem | null {
+  const senderTaskId = readNonEmptyString(origin.senderTaskId);
+  const text = readNonEmptyString(origin.body);
+  if (!senderTaskId || !text) return null;
+  const label = readNonEmptyString(origin.name) ?? readNonEmptyString(origin.from) ?? senderTaskId;
+  // A native task id cannot open a Paseo agent. Use a labeled message card
+  // instead of a navigation link to an unrelated managed agent.
+  return {
+    type: "tool_call",
+    callId,
+    name: "agent_message",
+    status: "completed",
+    error: null,
+    metadata: { senderTaskId },
+    detail: { type: "plain_text", icon: "bot", label, text },
+  };
+}
+
 function convertClaudeHistoryEntryPreamble(
   entry: ClaudeHistoryEntry,
 ): { shortCircuit: AgentTimelineItem[] } | { proceed: { content: unknown } } {
@@ -7852,12 +7949,10 @@ function convertClaudeHistoryEntryPreamble(
   if (entry.isCompactSummary) {
     return { shortCircuit: [] };
   }
+  const delivered = readClaudeDelivery(entry);
+  if (delivered) return { shortCircuit: [delivered] };
   if (entry.type === "user" && isSyntheticHistoryUserEntry(entry)) {
     return { shortCircuit: [] };
-  }
-  const steeredPrompt = readSteeredPromptHistoryItem(entry);
-  if (steeredPrompt) {
-    return { shortCircuit: [steeredPrompt] };
   }
   const goalAcknowledgement = readGoalAcknowledgement(entry);
   if (goalAcknowledgement) {

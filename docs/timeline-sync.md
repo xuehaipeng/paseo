@@ -52,8 +52,11 @@ deleting the agent, or a provider removing one of its own children, deletes hist
   can touch the file during command discovery without changing the conversation. Verify
   the replayed bytes before sending when the file changed under the same reply ID.
   Check the parent and child files across replay. Reconcile Claude children independently
-  because SendMessage can continue a child without a new parent prompt. Skip retired
-  children. Other providers retain their existing child histories.
+  because SendMessage can continue a child without a new parent prompt. A standalone peer
+  delivery can start a new child turn. A queued attachment belongs to the current turn.
+  Live task starts omit the transcript UUID even on resume, so compare those prompts at
+  the same position in the same child. Always compare known IDs. Skip retired children.
+  Other providers retain their existing child histories.
 - **Claude handoff** stores the release in Paseo before opening Desktop or offering a CLI
   command. Keep stored history readable while released. Only an explicit return can clear
   the release after checking the active profile, other writers and the transcript. A failed

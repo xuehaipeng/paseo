@@ -127,6 +127,110 @@ describe("ProviderSubagentStore", () => {
     });
   });
 
+  test("matches id-less live Claude resumes in order before appending another CLI reply", async () => {
+    const store = new ProviderSubagentStore(new AgentTimeline());
+    const id = "reviewer";
+    const prompt = (text: string, messageId?: string) =>
+      ({
+        provider: "claude",
+        event: { type: "timeline", id, item: { type: "user_message", text, messageId } },
+      }) as const;
+    const state = (status: "running" | "completed") =>
+      ({
+        provider: "claude",
+        event: { type: "upsert", id, status },
+      }) as const;
+    await store.applyBatch("parent", [
+      state("running"),
+      prompt("Start", "launch"),
+      prompt("Check"),
+      state("completed"),
+    ]);
+    const start = [
+      state("running"),
+      prompt("Start", "launch"),
+      prompt("Check", "resumed"),
+    ] as const;
+    const next = [
+      prompt("Check", "again"),
+      {
+        provider: "claude",
+        event: { type: "timeline", id, item: { type: "assistant_message", text: "Checked twice" } },
+      },
+      state("completed"),
+    ] as const;
+    expect(
+      await store.applyHistory("parent", [
+        ...start,
+        prompt("Check", "again"),
+        { provider: "claude", event: { type: "upsert", id, subtitle: "working" } },
+      ]),
+    ).toEqual([]);
+    expect(
+      await store.applyHistory("parent", [start[0], prompt("Start", "other"), start[2], ...next]),
+    ).toEqual([]);
+    expect(
+      await store.applyHistory("parent", [
+        start[0],
+        start[1],
+        prompt("Changed", "resumed"),
+        ...next,
+      ]),
+    ).toEqual([]);
+    expect(await store.applyHistory("parent", [...start, ...next])).toHaveLength(3);
+    expect(await store.applyHistory("parent", [...start, ...next])).toEqual([]);
+    expect((await store.fetchTimeline("parent", id)).rows.at(-1)?.item).toMatchObject({
+      text: "Checked twice",
+    });
+  });
+
+  test("a peer can resume a grandchild without replaying earlier queued deliveries", async () => {
+    const store = new ProviderSubagentStore(new AgentTimeline());
+    const id = "inner";
+    const peer = (callId: string) =>
+      ({
+        type: "tool_call",
+        name: "agent_message",
+        callId,
+        status: "completed",
+        error: null,
+        detail: { type: "plain_text", text: "Review again", label: "reviewer", icon: "bot" },
+        metadata: { senderTaskId: "sender" },
+      }) as const;
+    const entry = (item: AgentTimelineItem) =>
+      ({ provider: "claude", event: { type: "timeline", id, item } }) as const;
+    const done = {
+      provider: "claude",
+      event: { type: "upsert", id, status: "completed" },
+    } as const;
+    const initial = [
+      {
+        provider: "claude",
+        event: { type: "upsert", id, parentSubagentId: "outer", status: "running" },
+      },
+      entry({ type: "user_message", text: "Start", messageId: "launch" }),
+      entry({ type: "assistant_message", text: "Initial answer" }),
+    ] as const;
+    await store.applyBatch("parent", [...initial, done]);
+    const history = [
+      initial[0],
+      initial[1],
+      entry(peer("claude-peer:queued")),
+      initial[2],
+      entry(peer("claude-peer-turn:received")),
+      entry({ type: "assistant_message", text: "New answer" }),
+      done,
+    ];
+    expect(await store.applyHistory("parent", history)).toHaveLength(3);
+    expect(await store.applyHistory("parent", history)).toEqual([]);
+    expect((await store.fetchTimeline("parent", id)).rows.map((row) => row.item)).toMatchObject([
+      { text: "Start" },
+      { text: "Initial answer" },
+      { callId: "claude-peer-turn:received" },
+      { text: "New answer" },
+    ]);
+  });
+
   test("limits oversized provider child tool output before storage", async () => {
     const subagents = new ProviderSubagentStore(new AgentTimeline());
     const output = "x".repeat(70 * 1024);
