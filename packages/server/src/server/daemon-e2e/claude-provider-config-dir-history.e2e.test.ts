@@ -1,7 +1,15 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import pino from "pino";
 import { ClaudeAgentClient } from "../agent/providers/claude/agent.js";
-import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
+import fs, {
+  readFileSync,
+  mkdirSync,
+  mkdtempSync,
+  utimesSync,
+  rmSync,
+  writeFileSync,
+  symlinkSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -74,6 +82,7 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
     await daemon?.close().catch(() => undefined);
     client = undefined;
     daemon = undefined;
+    vi.restoreAllMocks();
     vi.unstubAllEnvs();
     rmSync(tempRoot, { recursive: true, force: true });
     if (prevClaudeConfigDir === undefined) {
@@ -108,6 +117,63 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
     client = undefined;
     daemon = undefined;
   }
+
+  test("searches shared Claude history beyond the import cap and fills pages after filtering", async () => {
+    vi.stubEnv("HOME", tempRoot);
+    vi.stubEnv("XDG_CONFIG_HOME", tempRoot);
+    vi.stubEnv("APPDATA", tempRoot);
+    const project = claudeProjectDirSync(cwd, { configDir: providerConfigDir });
+    function transcript(index: number, content: string, fields = {}) {
+      const sessionId = "00000000-0000-4000-8000-" + String(index).padStart(12, "0");
+      const file = path.join(project, sessionId + ".jsonl");
+      writeFileSync(
+        file,
+        JSON.stringify({ type: "user", sessionId, cwd, message: { content }, ...fields }),
+      );
+      utimesSync(file, index, index);
+      return sessionId;
+    }
+    const oldest = transcript(1, "Find my invoice draft\n" + "x".repeat(1000) + " private suffix");
+    for (let i = 2; i <= 505; i++) transcript(i, "Ordinary conversation " + i);
+    transcript(506, "Generate metadata for a coding agent based on the user prompt. Invoice");
+    transcript(507, "Invoice subagent", { isSidechain: true });
+    transcript(508, "Invoice in another workspace", { cwd: tempRoot });
+    const queryFactory = vi.fn(() => {
+      throw new Error("Discovery must not launch a query");
+    });
+    const connection = await startDaemon(
+      new ClaudeAgentClient({
+        logger: pino({ level: "silent" }),
+        runtimeSettings: { env: { CLAUDE_CONFIG_DIR: providerConfigDir } },
+        resolveBinary: async () => process.execPath,
+        resolveVersion: async () => "2.1.346",
+        queryFactory,
+      }),
+    );
+    const reads = vi.spyOn(fs, "createReadStream");
+    const request = { sharedClaude: true, cwd, limit: 2 };
+    const search = await connection.fetchRecentProviderSessions({ ...request, query: " INVOICE " });
+    expect(search.providerErrors ?? []).toEqual([]);
+    expect(search.entries).toEqual([
+      expect.objectContaining({
+        providerHandleId: oldest,
+        firstPromptPreview: null,
+        lastPromptPreview: null,
+      }),
+    ]);
+    expect(search.entries[0]?.title).toHaveLength(160);
+    expect(JSON.stringify(search.entries)).not.toContain("private suffix");
+    reads.mockClear();
+    const again = await connection.fetchRecentProviderSessions({ ...request, query: oldest });
+    expect(again.entries).toEqual(search.entries);
+    expect(reads.mock.calls.filter(([file]) => String(file).startsWith(project))).toHaveLength(0);
+    const recent = await connection.fetchRecentProviderSessions(request);
+    expect(recent.entries.map((entry) => entry.title)).toEqual([
+      "Ordinary conversation 505",
+      "Ordinary conversation 504",
+    ]);
+    expect(queryFactory).not.toHaveBeenCalled();
+  });
 
   test.skipIf(process.platform === "win32")(
     "shares a single Claude session across clients, release, restart and return",

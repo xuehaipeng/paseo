@@ -26,6 +26,8 @@ If your Claude login expires, sign in again in the Claude Code CLI and start a n
 
 In **New workspace**, choose a recent Claude Code conversation or search for one. A new agent tab in an existing workspace shows sessions for that directory. Choose the host where you ran Claude Code. A paired phone uses the same host and needs write access to continue a conversation.
 
+Search by title, project folder name, saved environment name or session ID. Search also checks the first 160 characters of the first and last prompts. You can find older conversations beyond the recent list. For a conversation without a title, the picker shows a short excerpt from the first prompt.
+
 For a fork, open the workspace for the fork’s own worktree. Claude Desktop can keep the transcript in the original project directory. Paseo finds it there using the session ID. Leave the transcript in place.
 
 Paseo also checks conversations you start here. If you continue one in Claude before switching back, choose **Continue in Paseo** to review the new turns before sending again. Paseo keeps a rejected attempt in the timeline and never resends it automatically.

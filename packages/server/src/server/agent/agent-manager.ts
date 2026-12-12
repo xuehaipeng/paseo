@@ -11,6 +11,7 @@ import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
 import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
 import { sharedClaudeRewind, matchesClaudeSnapshot } from "./providers/claude/shared-sessions.js";
 import { TimelineProjection } from "./timeline-projection.js";
+import { matchesImportableSessionQuery } from "./provider-session-import.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
 import { describeHookAgent, publishAgentStream } from "../plugins/lifecycle/index.js";
@@ -20,7 +21,7 @@ import type {
   PluginSessionOpenRequest,
 } from "@getpaseo/plugin/server";
 import { randomUUID } from "node:crypto";
-import { basename, resolve } from "node:path";
+import { resolve } from "node:path";
 import { stat } from "node:fs/promises";
 import {
   AGENT_LIFECYCLE_STATUSES,
@@ -1964,7 +1965,9 @@ export class AgentManager {
               limit: options?.limit,
               query: options?.query,
               scanLimit: options?.scanLimit,
-              ...(options?.sharedClaude ? { sharedClaude: true } : {}),
+              ...(options?.sharedClaude
+                ? { sharedClaude: true, includeSession: options.includeSession }
+                : {}),
               cwd: options?.cwd,
             }),
             IMPORTABLE_SESSION_LIST_TIMEOUT_MS,
@@ -1972,7 +1975,9 @@ export class AgentManager {
           );
           return {
             sessions: sessions
-              .filter((session) => matchesImportableSessionQuery(session, options?.query))
+              .filter((session) =>
+                matchesImportableSessionQuery(session, options?.query, options?.sharedClaude),
+              )
               .map((session) => Object.assign(session, { provider })),
             error: null,
           };
@@ -9592,18 +9597,6 @@ export class AgentManager {
     }
     return agent;
   }
-}
-
-function matchesImportableSessionQuery(
-  session: ImportableProviderSession,
-  rawQuery: string | undefined,
-): boolean {
-  const query = rawQuery?.trim().toLowerCase();
-  if (!query) return true;
-  const cwdBasename = basename(session.cwd.replaceAll("\\", "/"));
-  return [session.title, session.firstPromptPreview, session.lastPromptPreview, cwdBasename].some(
-    (value) => value?.toLowerCase().includes(query),
-  );
 }
 
 export function commandMayHaveChangedExternalState(command: string): boolean {

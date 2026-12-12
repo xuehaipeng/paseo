@@ -641,6 +641,8 @@ export interface AgentSlashCommand {
 
 export interface ListImportableSessionsOptions {
   sharedClaude?: boolean;
+  /** Apply host visibility rules before counting a shared session toward the page. */
+  includeSession?: (session: ImportableProviderSession) => boolean;
   /** Aborts provider work when the caller stops waiting for a listing. */
   signal?: AbortSignal;
   providerOptions?: ProviderOptions;

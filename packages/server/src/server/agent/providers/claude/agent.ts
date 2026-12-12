@@ -179,7 +179,10 @@ import {
   type ToolCallDetail,
   RewindNotAppliedError,
 } from "../../agent-sdk-types.js";
-import { importSessionFromPersistence } from "../../provider-session-import.js";
+import {
+  importSessionFromPersistence,
+  matchesImportableSessionQuery,
+} from "../../provider-session-import.js";
 import { runProviderRefreshActivity } from "../../provider-refresh-deadline.js";
 import {
   buildProviderUsageLaunch,
@@ -1855,11 +1858,14 @@ export class ClaudeAgentClient implements AgentClient {
   private readonly scheduleImportDescriptors = createImportDescriptorScheduler(
     (candidate: ClaudeSessionCandidate, signal) => this.readImportDescriptor(candidate, signal),
   );
-  private readonly importDescriptorCache = new LRUCache<string, ImportableProviderSession>({
-    max: 500,
+  private readonly importDescriptorCache = new LRUCache<
+    string,
+    { descriptor: ImportableProviderSession | null }
+  >({
+    // A 500-entry LRU evicts the next hit on every pass through a larger store.
+    max: 8192,
     maxSize: 8 * 1024 * 1024,
-    sizeCalculation: (descriptor, key) =>
-      128 + 2 * (JSON.stringify(descriptor).length + key.length),
+    sizeCalculation: (value, key) => 128 + 2 * (JSON.stringify(value).length + key.length),
   });
 
   constructor(options: ClaudeAgentClientOptions) {
@@ -2114,49 +2120,70 @@ export class ClaudeAgentClient implements AgentClient {
     const deadline = AbortSignal.timeout(45_000);
     const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
     signal.throwIfAborted();
-    const configDir = claudeConfigDir(this.buildProviderEnv());
-    const catalog = options?.sharedClaude
-      ? await readDesktopSessions(this.buildProviderEnv())
-      : null;
+    const env = this.buildProviderEnv();
+    const configDir = claudeConfigDir(env);
+    const catalog = options?.sharedClaude ? await readDesktopSessions(env) : null;
     signal.throwIfAborted();
     const limit = options?.limit ?? 20;
     const candidates = await collectRecentClaudeSessions({
       configDir,
       cwd: options?.cwd,
       catalog,
-      limit: Math.min(options?.scanLimit ?? limit * 3, 500),
+      limit:
+        catalog && options?.scanLimit === undefined
+          ? undefined
+          : Math.min(options?.scanLimit ?? limit * 3, 500),
       logger: this.logger,
       signal,
     });
-    const results = await this.scheduleImportDescriptors(candidates, signal);
-    const failures = results.filter((result) => result.type === "unreadable");
-    if (failures.length > 0 && failures.length === results.length) {
-      const errors = failures.map((result) => result.error);
+    const sessions = await this.listClaudeDescriptors(candidates, signal, catalog, limit, options);
+    await catalog?.assertCurrentProfile();
+    signal.throwIfAborted();
+    return sessions;
+  }
+
+  private async listClaudeDescriptors(
+    candidates: ClaudeSessionCandidate[],
+    signal: AbortSignal,
+    catalog: ClaudeSessionDiscoveryOptions["catalog"],
+    limit: number,
+    options?: ListImportableSessionsOptions,
+  ): Promise<ImportableProviderSession[]> {
+    const sessions: ImportableProviderSession[] = [];
+    const errors: Error[] = [];
+    // Keep the multi-provider import budget. In the shared picker, move the window
+    // until enough visible matches have been found or the deadline cancels the scan.
+    const batchSize = catalog ? Math.min(32, Math.max(4, limit)) : candidates.length;
+    for (let offset = 0; offset < candidates.length; offset += batchSize) {
+      const batch = candidates.slice(offset, offset + batchSize);
+      const results = await this.scheduleImportDescriptors(batch, signal);
+      for (const result of results) {
+        if (result.type === "unreadable") {
+          errors.push(result.error);
+          continue;
+        }
+        if (!result.descriptor) continue;
+        const session = structuredClone(result.descriptor);
+        if (catalog) {
+          const match = catalog.lookup(session.providerHandleId);
+          if (!match) continue;
+          session.cwd = match.record?.cwd ?? session.cwd;
+          session.environmentName = match.environmentName;
+          session.forkedFrom = match.forkedFrom;
+          if (!matchesImportableSessionQuery(session, options?.query, true)) continue;
+          if (options?.includeSession && !options.includeSession(session)) continue;
+        }
+        sessions.push(session);
+        if (sessions.length === limit) return sessions;
+      }
+    }
+    if (errors.length && errors.length === candidates.length) {
       throw new AggregateError(
         errors,
-        `Cannot list Claude sessions: all ${failures.length} candidate transcripts have unreadable import metadata. ${errors[0]!.message}`,
+        `Cannot list Claude sessions: all ${errors.length} candidate transcripts have unreadable import metadata. ${errors[0]!.message}`,
       );
     }
-    const parsed = results.filter((result) => result.type === "parsed");
-    return parsed
-      .map((result) => result.descriptor)
-      .filter((session): session is ImportableProviderSession => session !== null)
-      .flatMap((session) => {
-        if (!catalog) return [session];
-        const match = catalog.lookup(session.providerHandleId);
-        return match
-          ? [
-              {
-                ...session,
-                cwd: match.record?.cwd ?? session.cwd,
-                environmentName: match.environmentName,
-                forkedFrom: match.forkedFrom,
-              },
-            ]
-          : [];
-      })
-      .slice(0, limit)
-      .map((session) => structuredClone(session));
+    return sessions;
   }
 
   private async readImportDescriptor(
@@ -2165,11 +2192,11 @@ export class ClaudeAgentClient implements AgentClient {
   ): Promise<ClaudeImportDescriptorResult> {
     signal.throwIfAborted();
     const cached = this.importDescriptorCache.get(candidate.cacheKey);
-    if (cached) return { type: "parsed", descriptor: structuredClone(cached) };
+    if (cached) return { type: "parsed", descriptor: cached.descriptor };
 
     let descriptor: ImportableProviderSession | null;
     try {
-      descriptor = await parseClaudeSessionDescriptor(candidate.path, candidate.mtime, signal);
+      descriptor = await parseClaudeSessionDescriptor(candidate, signal);
     } catch (error) {
       signal.throwIfAborted();
       if (!(error instanceof Error) || !isExpectedClaudeImportFileError(error)) throw error;
@@ -2179,17 +2206,19 @@ export class ClaudeAgentClient implements AgentClient {
       );
       return { type: "unreadable", error };
     }
-    if (descriptor) {
-      const current = await fsPromises.stat(candidate.path).catch((error: unknown) => {
-        if (!isExpectedClaudeImportFileError(error)) throw error;
-        return null;
-      });
-      signal.throwIfAborted();
-      if (current && claudeSessionCacheKey(candidate.path, current) === candidate.cacheKey) {
-        this.importDescriptorCache.set(candidate.cacheKey, structuredClone(descriptor));
-      }
+    const current = await fsPromises.stat(candidate.path).catch((error: unknown) => {
+      if (!isExpectedClaudeImportFileError(error)) throw error;
+      return null;
+    });
+    signal.throwIfAborted();
+    if (
+      current &&
+      claudeSessionCacheKey(candidate.path, current, candidate.sharedSize !== undefined) ===
+        candidate.cacheKey
+    ) {
+      this.importDescriptorCache.set(candidate.cacheKey, { descriptor });
     }
-    return { type: "parsed", descriptor: descriptor ? structuredClone(descriptor) : null };
+    return { type: "parsed", descriptor };
   }
 
   async importSession(input: ImportProviderSessionInput, context: ImportProviderSessionContext) {
@@ -7963,10 +7992,11 @@ interface ClaudeSessionCandidate {
   path: string;
   mtime: Date;
   cacheKey: string;
+  sharedSize?: number;
 }
 
-function claudeSessionCacheKey(filePath: string, stats: fs.Stats): string {
-  return `${filePath}\0${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`;
+function claudeSessionCacheKey(filePath: string, stats: fs.Stats, shared = false): string {
+  return `${shared ? "shared:" : ""}${filePath}\0${stats.dev}:${stats.ino}:${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`;
 }
 
 function isMissingClaudeImportFile(error: unknown): boolean {
@@ -7991,10 +8021,13 @@ interface ClaudeSessionDiscoveryOptions {
   configDir: string;
   cwd?: string;
   catalog: Awaited<ReturnType<typeof readDesktopSessions>> | null;
-  limit: number;
+  limit?: number;
   logger: Logger;
   signal: AbortSignal;
 }
+
+// Overlapping searches from multiple clients share the filesystem budget.
+const discoverySlot = pLimit(12);
 
 async function collectRecentClaudeSessions({
   configDir,
@@ -8023,7 +8056,6 @@ async function collectRecentClaudeSessions({
     }
   }
 
-  const slot = pLimit(12);
   const root = path.join(configDir, "projects");
   const projectDir = cwd ? claudeProjectDirSync(cwd, { configDir }) : undefined;
   const desktopIds = cwd ? catalog?.sessionIdsForDirectory(cwd) : undefined;
@@ -8043,7 +8075,7 @@ async function collectRecentClaudeSessions({
     const directories = await readDirectory(root);
     const projects = await Promise.all(
       directories.map((dirName) =>
-        slot(async () => {
+        discoverySlot(async () => {
           signal.throwIfAborted();
           const projectPath = path.join(root, dirName);
           if (projectPath === projectDir) return [];
@@ -8076,7 +8108,7 @@ async function collectRecentClaudeSessions({
         return !!entry && (!entry.record || !desktopIds || desktopIds.has(id));
       })
       .map((fullPath) =>
-        slot(async () => {
+        discoverySlot(async () => {
           signal.throwIfAborted();
           try {
             const fileStats = await fsPromises.stat(fullPath);
@@ -8084,7 +8116,8 @@ async function collectRecentClaudeSessions({
             return {
               path: fullPath,
               mtime: fileStats.mtime,
-              cacheKey: claudeSessionCacheKey(fullPath, fileStats),
+              cacheKey: claudeSessionCacheKey(fullPath, fileStats, !!catalog),
+              ...(catalog ? { sharedSize: fileStats.size } : {}),
             };
           } catch (error) {
             recordDiscoveryFailure(error, fullPath);
@@ -8212,36 +8245,29 @@ function applyClaudeSessionEntryToAccumulator(
   }
 }
 
-async function parseClaudeSessionDescriptor(
-  filePath: string,
-  mtime: Date,
-  signal: AbortSignal,
-): Promise<ImportableProviderSession | null> {
-  const fileSessionId = resolveClaudeSessionIdFromFilePath(filePath);
-  const acc: ClaudeSessionDescriptorAccumulator = {
-    sessionId: fileSessionId,
-    hasFileSessionId: fileSessionId !== null,
-    cwd: null,
-    customTitle: null,
-    aiTitle: null,
-    firstPromptTitle: null,
-    firstPromptPreview: null,
-    lastPromptPreview: null,
-  };
+function applyDescriptorLine(bytes: Buffer, acc: ClaudeSessionDescriptorAccumulator): void {
+  if (!bytes.length) return;
+  const line = bytes.toString("utf8");
+  if (!shouldParseClaudeSessionDescriptorLine(line, acc)) return;
+  let entry: unknown;
+  try {
+    entry = JSON.parse(line);
+  } catch {
+    return;
+  }
+  applyClaudeSessionEntryToAccumulator(entry, acc);
+}
 
+async function streamClaudeDescriptor(
+  filePath: string,
+  acc: ClaudeSessionDescriptorAccumulator,
+  signal: AbortSignal,
+) {
   // Keep only the current record, including image records larger than a read chunk.
   const record: Buffer[] = [];
-  const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024, signal });
+  const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024, signal });
   function applyRecord(): void {
-    const line = Buffer.concat(record).toString("utf8");
-    if (!line || !shouldParseClaudeSessionDescriptorLine(line, acc)) return;
-    let entry: unknown;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      return;
-    }
-    applyClaudeSessionEntryToAccumulator(entry, acc);
+    applyDescriptorLine(record.length === 1 ? record[0]! : Buffer.concat(record), acc);
   }
   try {
     for await (const chunk of stream) {
@@ -8261,6 +8287,82 @@ async function parseClaudeSessionDescriptor(
   } finally {
     stream.destroy();
   }
+}
+
+// A real user row and a rename at the end are conclusive. Claude's last-prompt
+// summary can differ from the message. Never substitute it for searchable text.
+// Missing fields (including a fork's first own cwd) require the full stream.
+async function readSavedClaudeDescriptor(
+  filePath: string,
+  size: number,
+  acc: ClaudeSessionDescriptorAccumulator,
+  signal: AbortSignal,
+): Promise<ClaudeSessionDescriptorAccumulator | null> {
+  const window = 64 * 1024;
+  if (size <= 2 * window) return null;
+  const file = await fsPromises.open(filePath, "r");
+  try {
+    const bytes = Buffer.allocUnsafe(window);
+    if ((await file.read(bytes, 0, window, 0)).bytesRead !== window) return null;
+    signal.throwIfAborted();
+    let start = 0;
+    for (let end = bytes.indexOf(10); end >= 0; end = bytes.indexOf(10, start)) {
+      applyDescriptorLine(bytes.subarray(start, end), acc);
+      if (acc.firstPromptPreview && acc.ownCwd) break;
+      start = end + 1;
+    }
+    if (!acc.firstPromptPreview || !acc.ownCwd) return null;
+    // Claude repeats the rename on save. Widen the window only when the
+    // last user message is further back than that footer.
+    for (const length of [window, 2 * 1024 * 1024]) {
+      if (length >= size) break;
+      const tail = length === window ? bytes : Buffer.allocUnsafe(length);
+      if ((await file.read(tail, 0, length, size - length)).bytesRead !== length) break;
+      signal.throwIfAborted();
+      applyClaudeDescriptorTail(tail, acc);
+      if (!acc.customTitle) break;
+      if (acc.lastPromptPreview) return acc;
+    }
+    return null;
+  } finally {
+    await file.close();
+  }
+}
+
+function applyClaudeDescriptorTail(bytes: Buffer, acc: ClaudeSessionDescriptorAccumulator) {
+  acc.customTitle = null;
+  acc.lastPromptPreview = null;
+  // Drop the partial record before the first newline, including split UTF-8.
+  let start = bytes.indexOf(10) + 1;
+  while (start > 0 && start < bytes.length) {
+    const end = bytes.indexOf(10, start);
+    applyDescriptorLine(bytes.subarray(start, end < 0 ? bytes.length : end), acc);
+    start = end + 1;
+  }
+}
+
+async function parseClaudeSessionDescriptor(
+  { path: filePath, mtime, sharedSize }: ClaudeSessionCandidate,
+  signal: AbortSignal,
+): Promise<ImportableProviderSession | null> {
+  const fileSessionId = resolveClaudeSessionIdFromFilePath(filePath);
+  const initial: ClaudeSessionDescriptorAccumulator = {
+    sessionId: fileSessionId,
+    hasFileSessionId: fileSessionId !== null,
+    cwd: null,
+    customTitle: null,
+    aiTitle: null,
+    firstPromptTitle: null,
+    firstPromptPreview: null,
+    lastPromptPreview: null,
+  };
+
+  const saved =
+    sharedSize === undefined
+      ? null
+      : await readSavedClaudeDescriptor(filePath, sharedSize, { ...initial }, signal);
+  const acc = saved ?? initial;
+  if (!saved) await streamClaudeDescriptor(filePath, acc, signal);
 
   const sessionId = acc.sessionId;
   const cwd = acc.ownCwd ?? acc.cwd;
@@ -8275,7 +8377,9 @@ async function parseClaudeSessionDescriptor(
     title:
       acc.customTitle ??
       acc.aiTitle ??
-      normalizeClaudeSessionTitle(acc.firstPromptTitle) ??
+      (sharedSize === undefined
+        ? normalizeClaudeSessionTitle(acc.firstPromptTitle)
+        : acc.firstPromptPreview) ??
       `Claude session ${sessionId.slice(0, 8)}`,
     firstPromptPreview: acc.firstPromptPreview,
     lastPromptPreview: acc.lastPromptPreview,
