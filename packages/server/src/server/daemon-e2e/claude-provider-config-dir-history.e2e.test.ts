@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import pino from "pino";
 import { ClaudeAgentClient } from "../agent/providers/claude/agent.js";
 import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
@@ -74,6 +74,7 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
     await daemon?.close().catch(() => undefined);
     client = undefined;
     daemon = undefined;
+    vi.unstubAllEnvs();
     rmSync(tempRoot, { recursive: true, force: true });
     if (prevClaudeConfigDir === undefined) {
       delete process.env.CLAUDE_CONFIG_DIR;
@@ -319,6 +320,151 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
         released: true,
       });
       expect(readFileSync(file, "utf8")).toBe(extended);
+    },
+    60000,
+  );
+
+  test.skipIf(process.platform === "win32")(
+    "keeps Desktop history readable until the saved environment is available again",
+    async () => {
+      vi.stubEnv("HOME", tempRoot);
+      vi.stubEnv("XDG_CONFIG_HOME", tempRoot);
+      const desktop = path.join(
+        tempRoot,
+        ...(process.platform === "darwin" ? ["Library", "Application Support"] : []),
+        "Claude",
+      );
+      const records = path.join(desktop, "claude-code-sessions", "account", "org");
+      mkdirSync(records, { recursive: true });
+      const nativeId = "00000000-0000-4000-8000-000000000422";
+      writeFileSync(
+        path.join(providerConfigDir, ".claude.json"),
+        JSON.stringify({
+          oauthAccount: {
+            accountUuid: "account",
+            organizationUuid: "org",
+            emailAddress: "local@example.invalid",
+          },
+        }),
+      );
+      const executable = path.join(tempRoot, "claude");
+      writeFileSync(
+        executable,
+        [
+          "#!/bin/sh",
+          'case "$1" in',
+          ' auth) echo \'{"loggedIn":true,"orgId":"org","email":"local@example.invalid"}\';;',
+          " agents) echo '[]';;",
+          " *) echo '2.1.346';;",
+          "esac",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const provider = new ClaudeAgentClient({
+        logger: pino({ level: "silent" }),
+        resolveBinary: async () => executable,
+        resolveVersion: async () => "2.1.346",
+        runtimeSettings: {
+          env: { CLAUDE_CONFIG_DIR: providerConfigDir, PASEO_TEST_REGION: "local" },
+          command: { mode: "replace", argv: [executable] },
+        },
+        queryFactory() {
+          throw new Error("unexpected SDK launch");
+        },
+      });
+      const record = JSON.stringify({
+        sessionId: "local_test",
+        cwd,
+        cliSessionId: nativeId,
+        startedFromEnvironmentId: "desk",
+      });
+      const recordPath = path.join(records, "local_test.json");
+      writeFileSync(recordPath, record);
+      const file = path.join(
+        claudeProjectDirSync(cwd, { configDir: providerConfigDir }),
+        nativeId + ".jsonl",
+      );
+      const transcript = [
+        {
+          type: "user",
+          uuid: "q",
+          parentUuid: null,
+          message: { role: "user", content: "saved question" },
+        },
+        {
+          type: "assistant",
+          uuid: "a",
+          parentUuid: "q",
+          message: { role: "assistant", content: "saved reply", stop_reason: "end_turn" },
+        },
+      ]
+        .map((row) => JSON.stringify({ ...row, cwd, sessionId: nativeId }) + "\n")
+        .join("");
+      writeFileSync(file, transcript);
+      // The workspace directory disappeared after the last Desktop turn.
+      rmSync(cwd, { recursive: true });
+      const c = await startDaemon(provider);
+      const list = await c.fetchRecentProviderSessions({ sharedClaude: true, cwd });
+      expect(list.entries.map((e) => e.providerHandleId)).toEqual([nativeId]);
+      const agent = await c.importAgent({
+        providerId: "claude",
+        providerHandleId: nativeId,
+        cwd,
+        sharedClaude: true,
+        newWorkspace: true,
+      });
+      const sync = () => c.transferClaudeSession(agent.id, nativeId, "sync");
+      expect(agent.persistence?.metadata ?? {}).not.toHaveProperty("claudeEnvironmentRevision");
+      expect((await sync()).error).toMatch(/read.only.*environment/i);
+      const history = await c.fetchAgentTimeline(agent.id, {
+        direction: "tail",
+        limit: 0,
+        projection: "canonical",
+      });
+      expect(timelineText(history.entries)).toBe("saved question\nsaved reply");
+      const presetPath = path.join(desktop, "ccd-session-presets.json");
+      const save = (region: string) =>
+        writeFileSync(
+          presetPath,
+          JSON.stringify({
+            byAccount: {
+              account: {
+                presets: [
+                  {
+                    id: "desk",
+                    name: "Design",
+                    target: { kind: "local", cwd },
+                    settings: {
+                      modelId: "claude-sonnet-4-6",
+                      effort: "high",
+                      env: { PASEO_TEST_REGION: region },
+                    },
+                  },
+                ],
+              },
+            },
+          }),
+        );
+      save("local");
+      expect((await sync()).error).toMatch(/read.only.*folder/i);
+      mkdirSync(cwd);
+      save("private-value");
+      const mismatch = await c.transferClaudeSession(agent.id, nativeId, "paseo");
+      expect(mismatch.error).toMatch(/read.only.*variable/i);
+      expect(JSON.stringify([agent, mismatch, history])).not.toMatch(
+        /private-value|PASEO_TEST_REGION/,
+      );
+      save("local");
+      expect(await c.transferClaudeSession(agent.id, nativeId, "paseo")).toMatchObject({
+        error: null,
+        released: false,
+      });
+      expect((await c.fetchAgent(agent.id))?.agent).toMatchObject({
+        model: "claude-sonnet-4-6",
+        thinkingOptionId: "high",
+      });
+      expect(readFileSync(recordPath, "utf8")).toBe(record);
+      expect(readFileSync(file, "utf8")).toBe(transcript);
     },
     60000,
   );

@@ -38,7 +38,13 @@ Open **Claude Code …** above the composer to switch apps. Finish pending appro
 - **Continue in terminal** copies a resume command. Run it in the original directory on the host.
 - **Continue in Paseo** checks for new turns and returns control to Paseo. Use this if Desktop could not open. The handoff survives a daemon restart.
 
-Paseo reads the host’s Claude metadata. It leaves Claude’s settings and saved environments alone. Use the same account, organization and local worktree. A missing directory, mismatched environment or changed conversation branch can prevent continuation. Desktop-only tools and live teammate processes may be unavailable in the CLI. Cloud sessions and sessions on another machine need a daemon where the transcript lives.
+Paseo reads the host’s Claude metadata and leaves Claude’s settings and saved environments alone. Use the same account, organization and local worktree. Cloud sessions and sessions on another machine need a daemon where the transcript lives.
+
+### Saved Desktop environments
+
+Paseo uses the conversation’s model, effort and recorded folders, including folders added during the session. Saved environment values must match the host. Paseo keeps plan mode and starts other Desktop conversations in **Always Ask**. Choose the approval mode you want in Paseo. Desktop-only tools and live teammate processes may be unavailable in the CLI.
+
+If the preset or a folder is missing, a host variable differs, or Paseo cannot apply the tool policy, you can still read the saved history. Restore the original environment on the host and choose **Continue in Paseo**. A different account or a changed conversation branch can still prevent access.
 
 ## Does Claude Code cost extra in Paseo?
 
