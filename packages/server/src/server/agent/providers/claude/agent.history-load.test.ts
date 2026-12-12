@@ -622,18 +622,111 @@ describe("ClaudeAgentSession persisted history load", () => {
       const write = (last: unknown) =>
         writeFileSync(file, [...entries, last].map((row) => JSON.stringify(row)).join("\n"));
       write(marker);
-      await expect(readClaudeTail(file)).resolves.toEqual({
+      await expect(readClaudeTail(file)).resolves.toMatchObject({
         tail: "marker",
         canceledUserMessageId: "local-id",
       });
       write({ ...marker, promptId: "another-turn" });
-      await expect(readClaudeTail(file)).resolves.toEqual({ tail: "marker" });
+      await expect(readClaudeTail(file)).resolves.toMatchObject({ tail: "marker" });
       write({ ...prompt, message: marker.message });
       await expect(readClaudeTail(file)).rejects.toThrow(/complete reply/);
       write({ ...marker, message: { content: "unfinished" } });
       await expect(readClaudeTail(file)).rejects.toThrow(/complete reply/);
     },
   );
+
+  test.skipIf(process.platform === "win32").each(["new turn", "rewritten prompt", "metadata"])(
+    "rechecks a shared session after the ownership probe (%s)",
+    async (change) => {
+      const sessionId = "00000000-0000-4000-8000-000000000322";
+      const dir = path.dirname(transcriptPath());
+      mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, sessionId + ".jsonl");
+      const turn = (n: number) =>
+        [
+          {
+            type: "user",
+            uuid: "u" + n,
+            parentUuid: n === 1 ? null : "a1",
+            message: { role: "user", content: "prompt " + n },
+          },
+          {
+            type: "assistant",
+            uuid: "a" + n,
+            parentUuid: "u" + n,
+            message: { role: "assistant", content: "answer " + n, stop_reason: "end_turn" },
+          },
+        ]
+          .map((row) => JSON.stringify({ ...row, sessionId, cwd }) + "\n")
+          .join("");
+      const executable = path.join(tempRoot, "claude");
+      writeFileSync(
+        executable,
+        `#!/bin/sh
+if [ "$1" = agents ] && [ -f next-turn ]; then
+  cat next-turn >> transcript
+  rm next-turn
+fi
+echo '[]'
+`,
+        { mode: 0o755 },
+      );
+      writeFileSync(file, turn(1));
+      fs.symlinkSync(file, path.join(cwd, "transcript"));
+      const queryFactory = vi.fn(replyFactory("unexpected reply"));
+      const client = new ClaudeAgentClient({
+        logger: pino({ level: "silent" }),
+        resolveBinary: async () => executable,
+        resolveVersion: async () => "2.1.346",
+        queryFactory,
+      });
+      const { scope } = await readDesktopSessions(process.env);
+      const session = await client.resumeSession({
+        provider: "claude",
+        sessionId,
+        metadata: { cwd, claudeSessionScope: scope },
+      });
+      try {
+        if (change === "new turn") {
+          writeFileSync(path.join(cwd, "next-turn"), turn(2));
+        } else {
+          const prefix = change === "metadata" ? turn(1) : turn(1).replace("prompt 1", "modified");
+          writeFileSync(file, prefix + JSON.stringify({ type: "cost-state", sessionId }) + "\n");
+        }
+        if (change === "metadata") {
+          await collectSessionTurnEvents(session, "go ahead");
+          expect(queryFactory).toHaveBeenCalledTimes(1);
+          return;
+        }
+        await expect(session.startTurn("stale")).rejects.toThrow(/Continue in Paseo/);
+        if (change === "new turn") expect(fs.readFileSync(file, "utf8")).toBe(turn(1) + turn(2));
+        expect(queryFactory).not.toHaveBeenCalled();
+      } finally {
+        await session.close();
+      }
+    },
+  );
+
+  test("rejects a replacement transcript with the same last reply during replay", async () => {
+    const file = transcriptPath();
+    mkdirSync(path.dirname(file), { recursive: true });
+    const transcript = (text: string) =>
+      [
+        { type: "user", uuid: "u", message: { content: text } },
+        { type: "assistant", uuid: "a", message: { stop_reason: "end_turn" } },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n");
+    writeFileSync(file, transcript("before"));
+    const snapshot = {
+      file,
+      ...(await readClaudeTail(file)),
+      childRevision: await claudeChildRevision(file),
+    };
+    writeFileSync(file + ".tmp", transcript("edited"));
+    fs.renameSync(file + ".tmp", file);
+    await expect(verifyClaudeSnapshot(snapshot)).rejects.toThrow(/history changed/);
+  });
 
   test("rejects a snapshot when only a child sidechain advances during replay", async () => {
     const file = transcriptPath();
@@ -643,7 +736,11 @@ describe("ClaudeAgentSession persisted history load", () => {
       file,
       JSON.stringify({ type: "assistant", uuid: "a", message: { stop_reason: "end_turn" } }),
     );
-    const snapshot = { file, tail: "a", childRevision: await claudeChildRevision(file) };
+    const snapshot = {
+      file,
+      ...(await readClaudeTail(file)),
+      childRevision: await claudeChildRevision(file),
+    };
     await verifyClaudeSnapshot(snapshot);
     writeFileSync(
       path.join(children, "agent-child.jsonl"),

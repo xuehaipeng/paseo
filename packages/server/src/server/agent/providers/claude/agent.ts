@@ -110,6 +110,7 @@ import { normalizeProviderReplayTimestamp } from "../../provider-history-timesta
 import pLimit from "p-limit";
 import { createRealpathAwarePathMatcher } from "../../../../utils/path.js";
 import {
+  captureClaudePrefix,
   claudeSessionSharing,
   sharedClaudeRewind,
   readDesktopSessions,
@@ -535,6 +536,8 @@ type SharedClaudeRuntime = Pick<
 > & {
   environmentId?: string;
   file?: string;
+  parentRevision?: string;
+  prefix?: ReturnType<typeof captureClaudePrefix>;
   readOnlyReason?: string;
   environmentRevision?: string;
   sharing: ClaudeSessionSharing;
@@ -2760,6 +2763,7 @@ class ClaudeAgentSession implements AgentSession {
       pid: this.childProcess?.pid,
       // A restored preset still needs a fresh runtime even when the transcript is unchanged.
       tail: this.shared?.readOnlyReason ? undefined : this.shared?.tail,
+      parentRevision: this.shared?.parentRevision,
       childRevision: this.shared?.childRevision,
       environmentRevision: this.shared?.environmentRevision,
     };
@@ -3048,8 +3052,19 @@ class ClaudeAgentSession implements AgentSession {
       const ownCancellation =
         this.canceledUserMessageId !== null &&
         current.canceledUserMessageId === this.canceledUserMessageId;
+      let rewritten = false;
+      if (
+        !ownCancellation &&
+        this.shared.prefix &&
+        current.tail === this.shared.tail &&
+        current.parentRevision !== this.shared.parentRevision
+      ) {
+        rewritten = !(await this.shared.prefix.matches(current.file));
+        await verifyClaudeSnapshot(current);
+      }
       if (
         this.closed ||
+        rewritten ||
         (!ownCancellation && current.tail !== this.shared.tail) ||
         (this.shared.file !== undefined && current.file !== this.shared.file) ||
         current.environmentRevision !== this.shared.environmentRevision
@@ -3059,6 +3074,7 @@ class ClaudeAgentSession implements AgentSession {
         );
       this.shared.file = current.file;
       this.shared.tail = current.tail;
+      this.shared.parentRevision = current.parentRevision;
       this.canceledUserMessageId = null;
     }
   }
@@ -4203,7 +4219,12 @@ class ClaudeAgentSession implements AgentSession {
       return;
     }
     if (message.type === "assistant") {
-      if (this.shared) this.shared.tail = messageId;
+      if (this.shared) {
+        this.shared.tail = messageId;
+        // A live reply supersedes the file we replayed. Its disk write can lag the SDK event.
+        this.shared.parentRevision = undefined;
+        this.shared.prefix = undefined;
+      }
       this.rememberRewindAssistantAnchor(messageId);
       return;
     }
@@ -6563,28 +6584,34 @@ class ClaudeAgentSession implements AgentSession {
         );
         return;
       }
-      await withClaudeReplayHistory(historyPath, async (history) => {
-        const providerSubagentEvents: Extract<AgentStreamEvent, { type: "provider_subagent" }>[] =
-          [];
-        const replay = await this.ingestPersistedSidechains(history, providerSubagentEvents);
-        const timeline = await this.ingestPersistedHistory(
-          history.parentEntries,
-          replay,
-          providerSubagentEvents,
-          source,
-        );
-        if (providerSubagentEvents.length > 0) {
-          this.persistedProviderSubagentEvents = [
-            ...this.persistedProviderSubagentEvents,
-            ...providerSubagentEvents,
-          ];
-          this.historyPending = true;
-        }
-        if (timeline.length > 0) {
-          this.persistedHistory = [...this.persistedHistory, ...timeline];
-          this.historyPending = true;
-        }
-      });
+      const prefix = this.shared ? captureClaudePrefix() : undefined;
+      await withClaudeReplayHistory(
+        historyPath,
+        async (history) => {
+          const providerSubagentEvents: Extract<AgentStreamEvent, { type: "provider_subagent" }>[] =
+            [];
+          const replay = await this.ingestPersistedSidechains(history, providerSubagentEvents);
+          const timeline = await this.ingestPersistedHistory(
+            history.parentEntries,
+            replay,
+            providerSubagentEvents,
+            source,
+          );
+          if (providerSubagentEvents.length > 0) {
+            this.persistedProviderSubagentEvents = [
+              ...this.persistedProviderSubagentEvents,
+              ...providerSubagentEvents,
+            ];
+            this.historyPending = true;
+          }
+          if (timeline.length > 0) {
+            this.persistedHistory = [...this.persistedHistory, ...timeline];
+            this.historyPending = true;
+          }
+        },
+        prefix?.observe,
+      );
+      if (this.shared) this.shared.prefix = prefix;
     } catch (error) {
       this.resetPersistedHistoryReplayState();
       if (historyPath && isMissingTranscriptError({ error, historyPath })) {

@@ -47,9 +47,13 @@ deleting the agent, or a provider removing one of its own children, deletes hist
   an acknowledgement can still be in flight and blocks catch-up until it settles.
 - **Shared Claude sessions** follow the active transcript branch. An idle Claude process can
   append a sibling turn after another process continues the same UUID. File order alone would
-  show both branches. Check the native reply and child files across replay. Reconcile Claude
-  children independently because SendMessage can continue a child without a new parent prompt.
-  Skip retired children. Other providers retain their existing child histories.
+  show both branches. Read the transcript after checking for writers. A previous writer can
+  finish during the check. An unchanged reply ID can hide a rewritten prompt, and the SDK
+  can touch the file during command discovery without changing the conversation. Verify
+  the replayed bytes before sending when the file changed under the same reply ID.
+  Check the parent and child files across replay. Reconcile Claude children independently
+  because SendMessage can continue a child without a new parent prompt. Skip retired
+  children. Other providers retain their existing child histories.
 - **Claude handoff** stores the release in Paseo before opening Desktop or offering a CLI
   command. Keep stored history readable while released. Only an explicit return can clear
   the release after checking the active profile, other writers and the transcript. A failed

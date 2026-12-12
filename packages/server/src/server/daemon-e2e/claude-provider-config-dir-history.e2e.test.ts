@@ -272,6 +272,18 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
         error: null,
         released: false,
       });
+      // The last reply UUID alone cannot identify the snapshot. A rewritten
+      // earlier prompt must go through the same divergence checks on reconnect.
+      writeFileSync(file, turn(1).replace("question 1", "different!"));
+      expect(await first.transferClaudeSession(a.id, nativeId, "sync")).toMatchObject({
+        error: expect.stringMatching(/changed branches/),
+        released: false,
+      });
+      writeFileSync(file, turn(1));
+      expect(await first.transferClaudeSession(a.id, nativeId, "sync")).toMatchObject({
+        error: null,
+        released: false,
+      });
       expect((await first.fetchRecentProviderSessions({ sharedClaude: true })).entries).toEqual([]);
       expect(await first.transferClaudeSession(a.id, nativeId, "terminal")).toMatchObject({
         error: null,
@@ -366,6 +378,40 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
         error: null,
         released: false,
       });
+      // Reconnect with only part of the next turn on disk. The first complete
+      // snapshot should append once, and a later native rewind must preserve it.
+      const reconnected = new DaemonClient({ url: "ws://127.0.0.1:" + daemon!.port + "/ws" });
+      await reconnected.connect();
+      const continued = extended + turn(3);
+      try {
+        const sync = () => reconnected.transferClaudeSession(a.id, nativeId, "sync");
+        const text = async () =>
+          timelineText(
+            (
+              await reconnected.fetchAgentTimeline(a.id, {
+                direction: "tail",
+                limit: 0,
+                projection: "canonical",
+              })
+            ).entries,
+          );
+        const previous = timelineText(history.entries);
+        writeFileSync(file, continued.slice(0, -5));
+        expect(await sync()).toMatchObject({ error: expect.stringMatching(/complete reply/) });
+        expect(await text()).toBe(previous);
+        writeFileSync(file, continued);
+        expect(await sync()).toMatchObject({ error: null });
+        expect(await sync()).toMatchObject({ error: null });
+        const current = previous + "\nquestion 3\nanswer 3";
+        expect(await text()).toBe(current);
+        writeFileSync(file, turn(1));
+        expect(await sync()).toMatchObject({ error: expect.stringMatching(/changed branches/) });
+        expect(await text()).toBe(current);
+        writeFileSync(file, continued);
+        expect(await sync()).toMatchObject({ error: null });
+      } finally {
+        await reconnected.close();
+      }
       // Claude refuses --desktop with redirected output, even when already signed in.
       writeFileSync(
         executable,
@@ -385,7 +431,7 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
         error: null,
         released: true,
       });
-      expect(readFileSync(file, "utf8")).toBe(extended);
+      expect(readFileSync(file, "utf8")).toBe(continued);
     },
     60000,
   );
