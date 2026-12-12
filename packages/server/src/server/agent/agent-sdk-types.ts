@@ -804,6 +804,8 @@ export interface AgentLaunchContext {
 }
 
 export interface AgentCreateSessionOptions {
+  /** Arm native handoff for a durable, user-facing built-in Claude conversation. */
+  sharedClaude?: boolean;
   /**
    * Whether the provider should leave a durable native session behind.
    * Defaults to true. Providers that cannot honor false should no-op.

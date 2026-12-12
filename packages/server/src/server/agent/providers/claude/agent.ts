@@ -526,7 +526,12 @@ type ClaudeImportDescriptorResult =
   | { type: "parsed"; descriptor: ImportableProviderSession | null }
   | { type: "unreadable"; error: Error };
 
-type SharedClaudeRuntime = Awaited<ReturnType<ClaudeSessionSharing["inspect"]>> & {
+type SharedClaudeRuntime = Pick<
+  Awaited<ReturnType<ClaudeSessionSharing["inspect"]>>,
+  "scope" | "tail" | "childRevision" | "additionalDirectories"
+> & {
+  environmentId?: string;
+  file?: string;
   sharing: ClaudeSessionSharing;
   promptIds?: Map<string, string>;
 };
@@ -1873,7 +1878,11 @@ export class ClaudeAgentClient implements AgentClient {
     options?: AgentCreateSessionOptions,
   ): Promise<AgentSession> {
     const claudeConfig = this.assertConfig(config);
+    const sharing = options?.sharedClaude
+      ? claudeSessionSharing(this.buildProviderEnv(launchContext?.env), this.resolveBinary)
+      : undefined;
     return new ClaudeAgentSession(claudeConfig, {
+      shared: sharing && { sharing, ...(await sharing.start()) },
       defaults: this.defaults,
       runtimeSettings: this.runtimeSettings,
       agentId: launchContext?.agentId,
@@ -2987,7 +2996,9 @@ class ClaudeAgentSession implements AgentSession {
         cwd: this.config.cwd,
         scope: this.shared.scope,
         environmentId: this.shared.environmentId,
-        fresh: this.pendingFreshSessionId === this.claudeSessionId,
+        fresh:
+          this.pendingFreshSessionId === this.claudeSessionId ||
+          (!this.shared.file && !this.shared.tail),
         ownPid: this.childProcess?.pid,
       });
       const ownCancellation =
@@ -2996,13 +3007,14 @@ class ClaudeAgentSession implements AgentSession {
       if (
         this.closed ||
         (!ownCancellation && current.tail !== this.shared.tail) ||
-        current.file !== this.shared.file ||
+        (this.shared.file !== undefined && current.file !== this.shared.file) ||
         JSON.stringify(current.additionalDirectories) !==
           JSON.stringify(this.shared.additionalDirectories)
       )
         throw new Error(
           "Claude history or environment changed. Continue in Paseo to refresh before sending.",
         );
+      this.shared.file = current.file;
       this.shared.tail = current.tail;
       this.canceledUserMessageId = null;
     }

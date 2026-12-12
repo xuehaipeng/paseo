@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import pino from "pino";
 import { ClaudeAgentClient } from "../agent/providers/claude/agent.js";
-import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -273,6 +273,49 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
       expect(timelineText(history.entries)).toBe("question 1\nanswer 1\nquestion 2\nanswer 2");
       expect(await again.transferClaudeSession(a.id, nativeId, "desktop")).toMatchObject({
         error: expect.stringMatching(/Desktop/),
+        released: true,
+      });
+      expect(readFileSync(file, "utf8")).toBe(extended);
+      // A Desktop spare can still own this UUID while agents --json reports [].
+      const sessions = path.join(providerConfigDir, "sessions");
+      mkdirSync(sessions);
+      const pidFile = path.join(sessions, process.pid + ".json");
+      const writer = JSON.stringify({
+        pid: process.pid,
+        sessionId: nativeId,
+        entrypoint: "claude-desktop",
+        spare: true,
+      });
+      writeFileSync(pidFile, writer);
+      await expect(again.transferClaudeSession(a.id, nativeId, "paseo")).resolves.toMatchObject({
+        error: expect.stringMatching(/open in Claude/),
+        released: true,
+      });
+      expect(readFileSync(pidFile, "utf8")).toBe(writer);
+      rmSync(pidFile);
+      writeFileSync(path.join(sessions, "unrelated.key"), "not metadata");
+      symlinkSync(path.join(sessions, "unrelated.key"), pidFile);
+      await expect(again.transferClaudeSession(a.id, nativeId, "paseo")).resolves.toMatchObject({
+        error: null,
+        released: false,
+      });
+      // Claude refuses --desktop with redirected output, even when already signed in.
+      writeFileSync(
+        executable,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = agents ]; then echo "[]"; exit 0; fi',
+          "test -t 0 && test -t 1 && test -t 2 || exit 1",
+          'test . -ef "' + cwd + '" || exit 2',
+          'test "$CLAUDE_CONFIG_DIR" = "' + providerConfigDir + '" || exit 3',
+          'test "$1" = --desktop && test "$2" = --resume && test "$3" = "' +
+            nativeId +
+            '" || exit 4',
+          'echo "opening"',
+        ].join("\n"),
+      );
+      expect(await again.transferClaudeSession(a.id, nativeId, "desktop")).toMatchObject({
+        error: null,
         released: true,
       });
       expect(readFileSync(file, "utf8")).toBe(extended);

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import { readFile, readdir, stat, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import pLimit from "p-limit";
 import { z } from "zod";
 import { execCommand } from "../../../../utils/spawn.js";
@@ -129,7 +131,7 @@ function sessionPreferences(
   };
 }
 
-export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktopRoot()) {
+async function readClaudeProfile(env: NodeJS.ProcessEnv) {
   const configDir = claudeConfigDir(env);
   const profilePath = env.CLAUDE_CONFIG_DIR
     ? path.join(configDir, ".claude.json")
@@ -141,6 +143,11 @@ export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktop
   const scope = createHash("sha256")
     .update(JSON.stringify([configDir, account, org]))
     .digest("hex");
+  return { scope, profile, account, org };
+}
+
+export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktopRoot()) {
+  const { scope, profile, account, org } = await readClaudeProfile(env);
   const dir = path.join(root, "claude-code-sessions");
   const records = new Map<string, DesktopRecord>();
   const forbidden = new Set<string>();
@@ -307,6 +314,10 @@ export async function claudeChildRevision(file: string) {
       }),
     ),
   );
+  return hashChildRevision(stamps);
+}
+
+function hashChildRevision(stamps: (number | string)[][]) {
   return createHash("sha256").update(JSON.stringify(stamps)).digest("hex");
 }
 
@@ -334,6 +345,59 @@ export async function verifyClaudeSnapshot(input: {
     throw new Error("Claude history changed while opening. Try again.");
 }
 
+const openInClaude =
+  "This conversation is open in Claude Code. Close it there before continuing in Paseo.";
+
+// Desktop's bundled CLI 2.1.345 marks some idle processes as spare. Claude omits them
+// from agents --json but still refuses --desktop --resume for their UUIDs.
+const desktopProcess = z.object({
+  pid: z.number(),
+  sessionId: z.string(),
+  entrypoint: z.literal("claude-desktop"),
+});
+
+async function holdsDesktopSession(file: string, pid: number, id: string) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ESRCH") return false;
+  }
+  try {
+    const fd = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const buffer = Buffer.alloc(64 * 1024);
+      const { bytesRead } = await fd.read(buffer);
+      const text = buffer.toString("utf8", 0, bytesRead);
+      if (bytesRead < buffer.length && !text.includes(id)) return false;
+      const row = desktopProcess.safeParse(JSON.parse(text));
+      return row.success && row.data.pid === pid && row.data.sessionId === id;
+    } finally {
+      await fd.close();
+    }
+  } catch (error) {
+    if (missing(error)) return false;
+    // Parse errors may include private record contents.
+  }
+  throw new Error("Cannot verify Claude Desktop session ownership. Retry when Claude is idle.");
+}
+
+async function assertDesktopAvailable(env: NodeJS.ProcessEnv, id: string, ownPid?: number) {
+  const dir = path.join(claudeConfigDir(env), "sessions");
+  // The directory also holds credentials. Only numeric, regular process records are relevant.
+  const records = (await children(dir)).filter(
+    (f) => f.isFile() && /^[1-9]\d{0,8}\.json$/.test(f.name),
+  );
+  const owners = await Promise.all(
+    records.map(({ name }) =>
+      readSlot(async () => {
+        const pid = Number.parseInt(name, 10);
+        return pid !== ownPid && holdsDesktopSession(path.join(dir, name), pid, id);
+      }),
+    ),
+  );
+  if (owners.some(Boolean)) throw new Error(openInClaude);
+}
+
 export function assertClaudeAvailable(raw: unknown, id: string, cwd: string, ownPid?: number) {
   const entries = z
     .array(
@@ -344,9 +408,7 @@ export function assertClaudeAvailable(raw: unknown, id: string, cwd: string, own
   for (const entry of entries) {
     if (ownPid && entry.pid === ownPid) continue;
     if (entry.sessionId === id || (!entry.sessionId && matches(entry.cwd)))
-      throw new Error(
-        "This conversation is open in Claude Code. Close it there before continuing in Paseo.",
-      );
+      throw new Error(openInClaude);
   }
 }
 
@@ -410,18 +472,25 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
       });
       // JSON parser errors can echo account information from the command's output.
       // Keep all CLI diagnostics inside the host boundary.
-      return args[0] === "--desktop" ? undefined : JSON.parse(stdout);
+      return JSON.parse(stdout);
     } catch {
-      if (args[0] === "--desktop")
-        throw new Error(
-          "Cannot open Claude Desktop. Check the host’s desktop and subscription sign-in, or return to Paseo.",
-        );
       throw new Error(
         "Cannot verify Claude session ownership. Check the host’s Claude CLI and retry.",
       );
     }
   }
   return {
+    // Claude assigns the UUID on the first query. Pin the store and account
+    // before launch without scanning Desktop records or spawning the CLI.
+    async start() {
+      const { scope } = await readClaudeProfile(env);
+      return {
+        scope,
+        tail: undefined,
+        childRevision: hashChildRevision([]),
+        additionalDirectories: [],
+      };
+    },
     async inspect({ sessionId, cwd, scope, ownPid, fresh, environmentId }: InspectOptions) {
       const catalog = await readDesktopSessions(env);
       const native = catalog.lookup(sessionId);
@@ -462,6 +531,7 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
         claudeChildRevision(file),
       ]);
       assertClaudeAvailable(await run(["agents", "--json"], cwd), sessionId, cwd, ownPid);
+      await assertDesktopAvailable(env, sessionId, ownPid);
       return {
         scope: catalog.scope,
         environmentId: record?.cliSessionId ?? undefined,
@@ -474,7 +544,29 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
       };
     },
     async openDesktop(sessionId: string, cwd: string) {
-      await run(["--desktop", "--resume", uuid.parse(sessionId)], cwd);
+      // --desktop rejects redirected stdio. Isolate the short-lived PTY in a
+      // child so a native ConPTY spawn failure cannot take down the daemon.
+      const source = import.meta.url.endsWith(".ts");
+      const launcher = new URL(
+        source ? "./desktop-launcher.ts" : "./desktop-launcher.js",
+        import.meta.url,
+      );
+      try {
+        const args = source ? ["--import", import.meta.resolve("tsx")] : [];
+        args.push(fileURLToPath(launcher), await binary(), uuid.parse(sessionId));
+        await execCommand(process.execPath, args, {
+          cwd,
+          envMode: "internal",
+          env: { ...env, ELECTRON_RUN_AS_NODE: "1" },
+          timeout: 12000,
+          killSignal: "SIGKILL",
+          shell: false,
+        });
+      } catch {
+        throw new Error(
+          "Cannot open Claude Desktop. Check the host’s desktop and subscription sign-in, or return to Paseo.",
+        );
+      }
     },
   };
 }

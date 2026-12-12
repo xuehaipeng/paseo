@@ -82,6 +82,9 @@ function ownedPrompts(
     if (row.item.type !== "user_message") continue;
     const prompt = promptsBySeq.get(row.seqStart);
     if (!prompt) continue;
+    // A failed preflight leaves a visible attempt but cannot have advanced
+    // provider history. An unacknowledged send can still be in flight.
+    if (row.rejected && !prompt.providerMessageId) continue;
     trailingUndeliveredPrompt = prompt.submitted && !prompt.providerMessageId;
     if (!trailingUndeliveredPrompt) {
       acknowledged.push({
