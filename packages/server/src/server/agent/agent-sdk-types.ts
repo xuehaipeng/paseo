@@ -865,6 +865,7 @@ export interface AgentSession {
   claudeRuntime?(): {
     pid?: number;
     tail?: string;
+    parentRevision?: string;
     childRevision?: string;
     environmentRevision?: string;
   };

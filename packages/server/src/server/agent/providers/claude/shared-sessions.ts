@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, createReadStream, type Stats } from "node:fs";
 import { readFile, readdir, stat, open } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -292,6 +292,35 @@ function canceledPrompt(rows: Iterable<TailRow>, promptId: string | null | undef
   }
 }
 
+// The SDK can touch a transcript or append housekeeping rows during command
+// discovery. Hash bytes already read by replay. Only re-read that prefix when
+// the file revision changed but the final message UUID did not.
+export function captureClaudePrefix() {
+  const digest = createHash("sha256");
+  let length = 0;
+  return {
+    observe(chunk: Buffer) {
+      digest.update(chunk);
+      length += chunk.length;
+    },
+    async matches(file: string) {
+      if (!length) return false;
+      const current = createHash("sha256");
+      for await (const chunk of createReadStream(file, {
+        end: length - 1,
+        highWaterMark: 1024 * 1024,
+      })) {
+        current.update(chunk);
+      }
+      return digest.copy().digest().equals(current.digest());
+    },
+  };
+}
+
+function transcriptRevision(info: Stats) {
+  return `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+}
+
 // Read a bounded tail. A partial final line, pending tool call or an ambiguous
 // tail must never be imported as a complete, immutable turn.
 export async function readClaudeTail(file: string) {
@@ -301,25 +330,26 @@ export async function readClaudeTail(file: string) {
     const bytes = Buffer.alloc(Math.min(before.size, 4 * 1024 * 1024));
     const start = before.size - bytes.length;
     const { bytesRead } = await fd.read(bytes, 0, bytes.length, start);
-    const after = await fd.stat();
-    if (
-      bytesRead !== bytes.length ||
-      before.size !== after.size ||
-      before.mtimeMs !== after.mtimeMs
-    )
+    // Stat the path, not just the open descriptor. Claude may have replaced the file.
+    const parentRevision = transcriptRevision(before);
+    if (bytesRead !== bytes.length || parentRevision !== transcriptRevision(await stat(file)))
       throw new Error("Claude is still saving this session. Retry when it finishes.");
     const rows = transcriptTailRows(bytes, start > 0);
     const entry = rows.next().value;
     if (entry?.uuid) {
       if (entry.type === "user" && isCancellation(entry))
-        return { tail: entry.uuid, canceledUserMessageId: canceledPrompt(rows, entry.promptId) };
+        return {
+          parentRevision,
+          tail: entry.uuid,
+          canceledUserMessageId: canceledPrompt(rows, entry.promptId),
+        };
       if (
         entry.type === "assistant" &&
         ["end_turn", "stop_sequence", "max_tokens", "refusal"].includes(
           entry.message?.stop_reason ?? "",
         )
       )
-        return { tail: entry.uuid };
+        return { parentRevision, tail: entry.uuid };
     }
     throw new Error(
       "Claude has not saved a complete reply yet. Finish the turn in Claude and retry.",
@@ -367,21 +397,25 @@ async function inspectTail(file: string, fresh = false) {
   try {
     return await readClaudeTail(file);
   } catch (error) {
-    if (fresh && missing(error)) return { tail: undefined, canceledUserMessageId: undefined };
+    if (fresh && missing(error))
+      return { parentRevision: undefined, tail: undefined, canceledUserMessageId: undefined };
     throw error;
   }
 }
 
 export async function verifyClaudeSnapshot(input: {
   file: string;
+  parentRevision: string | undefined;
   tail: string | undefined;
   childRevision: string;
 }) {
-  const [{ tail }, childRevision] = await Promise.all([
-    inspectTail(input.file, input.tail === undefined),
-    claudeChildRevision(input.file),
-  ]);
-  if (tail !== input.tail || childRevision !== input.childRevision)
+  const childRevision = await claudeChildRevision(input.file);
+  const { tail, parentRevision } = await inspectTail(input.file, input.tail === undefined);
+  if (
+    tail !== input.tail ||
+    parentRevision !== input.parentRevision ||
+    childRevision !== input.childRevision
+  )
     throw new Error("Claude history changed while opening. Try again.");
 }
 
@@ -542,6 +576,7 @@ async function resolveEnvironment(cwd: string, entry: LocalSession, env: NodeJS.
 }
 interface ClaudeSnapshot {
   tail?: string;
+  parentRevision?: string;
   childRevision?: string;
   environmentRevision?: string;
 }
@@ -553,6 +588,7 @@ export function matchesClaudeSnapshot(
   return (
     runtime !== undefined &&
     runtime.tail === snapshot.tail &&
+    runtime.parentRevision === snapshot.parentRevision &&
     runtime.childRevision === snapshot.childRevision &&
     runtime.environmentRevision === snapshot.environmentRevision
   );
@@ -640,13 +676,14 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
       // account and process probes. Never launch a conversation in the fallback.
       const probeDir = environment.problem ? claudeConfigDir(env) : cwd;
       if (record) await checkDesktopAccount(catalog.profile, probeDir);
-      const file = await claudeTranscriptPath({ cwd, sessionId, configDir: claudeConfigDir(env) });
-      const [boundary, childRevision] = await Promise.all([
-        inspectTail(file, fresh),
-        claudeChildRevision(file),
-      ]);
+      // The previous writer can finish and exit while the CLI is listing processes.
+      // Inspect the transcript only once that probe has returned.
       assertClaudeAvailable(await run(["agents", "--json"], probeDir), sessionId, cwd, ownPid);
       await assertDesktopAvailable(env, sessionId, ownPid);
+      await catalog.assertCurrentProfile();
+      const file = await claudeTranscriptPath({ cwd, sessionId, configDir: claudeConfigDir(env) });
+      const childRevision = await claudeChildRevision(file);
+      const boundary = await inspectTail(file, fresh);
       return {
         scope: catalog.scope,
         environmentId: record?.cliSessionId ?? undefined,

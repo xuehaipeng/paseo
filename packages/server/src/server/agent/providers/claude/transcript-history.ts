@@ -33,6 +33,7 @@ interface RecordLocation {
 async function* locatedRecords(
   file: string,
   fd: FileHandle,
+  onChunk?: (chunk: Buffer) => void,
 ): AsyncGenerator<{ entry: TranscriptEntry; location: RecordLocation }> {
   const stat = await fd.stat();
   // Opening a directory succeeds on some platforms; it must never look like empty history.
@@ -53,6 +54,7 @@ async function* locatedRecords(
     const { bytesRead: count } = await fd.read(buffer, 0, buffer.length, null);
     if (count === 0) break;
     remaining -= count;
+    onChunk?.(buffer.subarray(0, count));
     let sliceStartedAt = performance.now();
     let start = 0;
     let end: number;
@@ -262,10 +264,11 @@ export interface ClaudeReplayHistory {
 export async function withClaudeReplayHistory<T>(
   historyPath: string,
   consume: (history: ClaudeReplayHistory) => Promise<T>,
+  onParentChunk?: (chunk: Buffer) => void,
 ): Promise<T> {
   const descriptors = new Map<string, FileHandle>();
   try {
-    return await consume(await indexHistory(historyPath, descriptors));
+    return await consume(await indexHistory(historyPath, descriptors, onParentChunk));
   } finally {
     await closeReplaySources(descriptors.values());
   }
@@ -280,6 +283,7 @@ async function closeReplaySources(descriptors: Iterable<FileHandle>): Promise<vo
 async function indexHistory(
   historyPath: string,
   descriptors: Map<string, FileHandle>,
+  onParentChunk?: (chunk: Buffer) => void,
 ): Promise<ClaudeReplayHistory> {
   const sessionDirectory = path.join(
     path.dirname(historyPath),
@@ -325,7 +329,12 @@ async function indexHistory(
   ): Promise<void> {
     const fd = await fs.open(file, "r");
     descriptors.set(file, fd);
-    for await (const { entry, location } of locatedRecords(file, fd)) visit(entry, location);
+    for await (const { entry, location } of locatedRecords(
+      file,
+      fd,
+      file === historyPath ? onParentChunk : undefined,
+    ))
+      visit(entry, location);
   }
   for (const file of sidechainFiles) {
     await scan(file, (entry, location) => {
