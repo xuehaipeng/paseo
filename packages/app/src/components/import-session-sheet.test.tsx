@@ -210,9 +210,10 @@ vi.mock("@/runtime/host-features", () => ({
 const sharedClient = vi.hoisted(() => ({
   fetchRecentProviderSessions: vi.fn(),
   transferClaudeSession: vi.fn(),
+  navigate: vi.fn(),
   importAgent: vi.fn(),
 }));
-vi.mock("@/hooks/use-import-session", () => ({ useNavigateToImportedAgent: () => vi.fn() }));
+vi.mock("@/utils/navigate-to-agent", () => ({ navigateToAgent: sharedClient.navigate }));
 vi.mock("@/hooks/use-app-visible", () => ({ useAppVisible: () => true }));
 vi.mock("@/stores/session-store", () => ({ useSessionStore: () => "native" }));
 vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn() }));
@@ -435,7 +436,10 @@ describe("ImportSessionSheet", () => {
         }),
       ],
     });
-    sharedClient.importAgent.mockResolvedValue(createImportedAgentSnapshot("agent"));
+    sharedClient.importAgent.mockResolvedValue({
+      ...createImportedAgentSnapshot("agent"),
+      workspaceId: "workspace",
+    });
     render(node);
     await screen.findByText("Review fork");
     expect(sharedClient.fetchRecentProviderSessions).toHaveBeenCalledWith(
@@ -451,6 +455,45 @@ describe("ImportSessionSheet", () => {
       workspaceId: "workspace",
       sharedClaude: true,
     });
+    cache.clear();
+  });
+
+  it("follows an agent another client just opened in a different workspace", async () => {
+    const cache = new QueryClient();
+    const onCreated = vi.fn();
+    applyHostMocks();
+    mockHostFeatures.current.claudeSessionSharing = true;
+    sharedClient.fetchRecentProviderSessions.mockResolvedValue({
+      entries: [
+        createProviderSessionEntry({
+          providerId: "claude",
+          providerHandleId: "native",
+          title: "Invoice review",
+        }),
+      ],
+    });
+    const winner = { ...createImportedAgentSnapshot("winner"), workspaceId: "other-workspace" };
+    sharedClient.importAgent.mockResolvedValue(winner);
+    render(
+      <QueryClientProvider client={cache}>
+        <RecentClaudeSessions
+          serverId="host"
+          cwd="/repo/paseo"
+          workspaceId="workspace"
+          onCreated={onCreated}
+        />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Invoice review"));
+    await waitFor(() =>
+      expect(sharedClient.navigate).toHaveBeenCalledWith({
+        serverId: "host",
+        agentId: winner.id,
+        workspaceId: winner.workspaceId,
+        asTab: true,
+      }),
+    );
+    expect(onCreated).not.toHaveBeenCalled();
     cache.clear();
   });
 

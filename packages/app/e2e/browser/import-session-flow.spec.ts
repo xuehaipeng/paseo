@@ -9,6 +9,13 @@ import { loadProtocolSchemas } from "../support/helpers/daemon-client-loader";
 import { expect, test, type Page } from "../support/fixtures";
 import { installDaemonWebSocketGate } from "../support/helpers/daemon-websocket-gate";
 import { addConnectedHostAndReload } from "../support/helpers/hosts";
+import { primeAdditionalPage } from "../support/helpers/archive-tab";
+import {
+  fillComposerDraft,
+  expectComposerDraft,
+  expectComposerEditable,
+} from "../support/helpers/composer";
+import { runCommandCenterItem } from "../support/helpers/command-center";
 import { ImportSessionFlow } from "../support/helpers/import-session";
 import { startIsolatedHostDaemon } from "../support/helpers/isolated-host-daemon";
 import {
@@ -24,6 +31,7 @@ const SCREENSHOT_DIRECTORY = path.join(
   ".paseo/plans/import-session-ux",
 );
 const claudeConfigDirectory = mkdtempSync(path.join(tmpdir(), "paseo-import-flow-claude-"));
+const claudeProbe = path.resolve("e2e/fixtures/fake-claude.mjs");
 const brokenProvider = "broken-acp";
 
 const disabledProviders = {
@@ -42,6 +50,9 @@ test.use({
     agents: {
       providers: {
         ...disabledProviders,
+        ...(process.platform !== "win32"
+          ? { claude: { command: { mode: "replace", argv: [claudeProbe] } } }
+          : {}),
         [brokenProvider]: {
           extends: "acp",
           label: "Broken ACP",
@@ -639,19 +650,60 @@ async function capture(page: Page, testInfo: TestInfo, name: string): Promise<vo
   await copyFile(outputPath, path.join(SCREENSHOT_DIRECTORY, name));
 }
 
+interface ClaudeFixture {
+  cwd: string;
+  id: string;
+  title: string;
+  prompt: string;
+  answer?: string;
+}
+
+async function writeClaudeFixture(session: ClaudeFixture, timestamp: Date) {
+  const projectDirectory = path.join(
+    claudeConfigDirectory,
+    "projects",
+    session.cwd.replace(/[^a-zA-Z0-9]/g, "-"),
+  );
+  await mkdir(projectDirectory, { recursive: true });
+  const sessionPath = path.join(projectDirectory, `${session.id}.jsonl`);
+  const records = [
+    {
+      type: "user",
+      uuid: `${session.id}-user`,
+      message: { role: "user", content: session.prompt },
+      cwd: session.cwd,
+      sessionId: session.id,
+    },
+    ...(session.answer
+      ? [
+          {
+            type: "assistant",
+            uuid: `${session.id}-assistant`,
+            parentUuid: `${session.id}-user`,
+            message: {
+              role: "assistant",
+              stop_reason: "end_turn",
+              content: [{ type: "text", text: session.answer }],
+            },
+            cwd: session.cwd,
+            sessionId: session.id,
+          },
+        ]
+      : []),
+    { type: "custom-title", customTitle: session.title, sessionId: session.id },
+  ];
+  await writeFile(sessionPath, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
+  await utimes(sessionPath, timestamp, timestamp);
+  return sessionPath;
+}
+
 async function seedClaudeSessions(input: {
   projectRoot: string;
   worktreeDirectory: string;
   unrelatedDirectory: string;
   importSessionId: string;
 }): Promise<number> {
-  const sessions: {
-    cwd: string;
-    id: string;
-    title: string;
-    prompt: string;
-    answer?: string;
-  }[] = [
+  const sessions: ClaudeFixture[] = [
     {
       cwd: input.projectRoot,
       id: input.importSessionId,
@@ -681,40 +733,169 @@ async function seedClaudeSessions(input: {
   ];
   const newest = Date.now() - 60_000;
   for (const [index, session] of sessions.entries()) {
-    const projectDirectory = path.join(
-      claudeConfigDirectory,
-      "projects",
-      session.cwd.replace(/[^a-zA-Z0-9]/g, "-"),
-    );
-    await mkdir(projectDirectory, { recursive: true });
-    const sessionPath = path.join(projectDirectory, `${session.id}.jsonl`);
-    const records = [
-      {
-        type: "user",
-        uuid: `${session.id}-user`,
-        message: { role: "user", content: session.prompt },
-        cwd: session.cwd,
-        sessionId: session.id,
-      },
-      ...(session.answer
-        ? [
-            {
-              type: "assistant",
-              uuid: `${session.id}-assistant`,
-              message: {
-                role: "assistant",
-                content: [{ type: "text", text: session.answer }],
-              },
-              cwd: session.cwd,
-              sessionId: session.id,
-            },
-          ]
-        : []),
-      { type: "custom-title", customTitle: session.title, sessionId: session.id },
-    ];
-    await writeFile(sessionPath, `${records.map((record) => JSON.stringify(record)).join("\n")}\n`);
-    const timestamp = new Date(newest - index * 60_000);
-    await utimes(sessionPath, timestamp, timestamp);
+    await writeClaudeFixture(session, new Date(newest - index * 60_000));
   }
   return newest;
 }
+
+for (const newWorkspaceWins of [true, false]) {
+  const width = newWorkspaceWins ? 1280 : 390;
+  test(
+    "shared Claude picker follows the winning workspace from two clients at " + width,
+    async ({ page, browser, baseURL }, testInfo) => {
+      test.skip(process.platform === "win32", "The ownership probe runs an executable script");
+      const folder = await createTempDirectory("invoices-");
+      const { workspaceId: target, projectId } = await openProjectViaDaemon(client, folder.path);
+      const before = (await client.fetchWorkspaces()).entries.length;
+      const other = await browser.newPage({ baseURL });
+      const files: string[] = [];
+      const selected = newWorkspaceWins
+        ? "00000000-0000-4000-8000-000000000041"
+        : "00000000-0000-4000-8000-000000000042";
+      const prompt = "Check the invoice subtotal " + width;
+      const local = "00000000-0000-4000-8000-000000000043";
+      const elsewhere = "00000000-0000-4000-8000-000000000044";
+      const draft = "Keep this note in the original workspace";
+      const otherViewport = { width: newWorkspaceWins ? 390 : 1280, height: 844 };
+      try {
+        const rows = [
+          {
+            id: elsewhere,
+            cwd: scenario.unrelatedDirectory,
+            title: "Unrelated project planning",
+            prompt: "Plan launch",
+          },
+          {
+            id: local,
+            cwd: folder.path,
+            title: "Review the release notes",
+            prompt: "Review this release",
+          },
+          {
+            id: selected,
+            cwd: folder.path,
+            title: "Invoice reconciliation",
+            prompt,
+            answer: "The subtotal matches.",
+          },
+        ];
+        for (const [index, fixture] of rows.entries())
+          files.push(
+            await writeClaudeFixture(fixture, new Date(Date.now() - (index + 1) * 60_000)),
+          );
+        const global = new ImportSessionFlow(page);
+        const workspace = new ImportSessionFlow(other);
+        const gate = await installDaemonWebSocketGate(newWorkspaceWins ? other : page);
+        await global.openWorkspace(target, { width, height: 844 });
+        await global.revealNewWorkspaceEntryPoint();
+        await other.addInitScript(() =>
+          localStorage.setItem(
+            "@paseo:onboarding",
+            JSON.stringify({ completedAt: new Date(0).toISOString() }),
+          ),
+        );
+        await primeAdditionalPage(other);
+        await workspace.openWorkspace(target, otherViewport);
+        await runCommandCenterItem(other, "New agent");
+        const row = (p: Page, id: string) =>
+          p.getByTestId("claude-session-" + id).filter({ visible: true });
+        await expect(row(page, elsewhere)).toBeInViewport();
+        await expect(row(page, local)).toBeInViewport();
+        await expect(row(other, local)).toBeInViewport();
+        await expect(row(other, elsewhere)).toHaveCount(0);
+        if (newWorkspaceWins) await fillComposerDraft(other, draft);
+        for (const [p, entry] of [
+          [page, "new"],
+          [other, "draft"],
+        ] as const) {
+          await p.screenshot({ path: testInfo.outputPath(entry + "-recent.png") });
+          await p
+            .getByTestId("recent-claude-sessions")
+            .filter({ visible: true })
+            .getByRole("button", { name: "Search", exact: true })
+            .click();
+          const search = p.getByPlaceholder("Search sessions...");
+          await search.fill("SUBTOTAL");
+          await expect(row(p, local)).toHaveCount(0);
+          await expect(row(p, selected)).toBeInViewport();
+          await p.screenshot({ path: testInfo.outputPath(entry + "-search.png") });
+        }
+        gate.holdNextClientRequest("import_agent_request");
+        await row(newWorkspaceWins ? other : page, selected).click();
+        await gate.waitForHeldClientRequest();
+        await row(newWorkspaceWins ? page : other, selected).click();
+        const winner = newWorkspaceWins
+          ? await global.expectImportedIntoNewWorkspace({
+              existingWorkspaceId: target,
+              userText: prompt,
+            })
+          : target;
+        if (!newWorkspaceWins) await workspace.expectImportedIntoWorkspace(target, prompt);
+        gate.releaseHeldClientRequest();
+        await (newWorkspaceWins ? workspace : global).expectImportedIntoWorkspace(winner, prompt);
+        for (const p of [page, other]) {
+          await expect(p.getByPlaceholder("Search sessions...")).toBeHidden();
+          await expectComposerEditable(p);
+          await expect(p.getByTestId("assistant-message").filter({ visible: true })).toHaveText(
+            "The subtotal matches.",
+          );
+          await p.screenshot({
+            path: testInfo.outputPath((p === page ? "new" : "draft") + "-opened.png"),
+          });
+        }
+        const agents = (await client.fetchAgents()).entries.filter(
+          ({ agent }) => agent.persistence?.sessionId === selected,
+        );
+        expect(agents).toHaveLength(1);
+        expect(agents[0]?.agent.workspaceId).toBe(winner);
+        expect((await client.fetchWorkspaces()).entries).toHaveLength(
+          before + Number(newWorkspaceWins),
+        );
+        if (newWorkspaceWins) {
+          await workspace.openWorkspace(target, otherViewport);
+          await expectComposerDraft(other, draft);
+        }
+      } finally {
+        await other.close();
+        await client.removeProject(projectId);
+        await folder.cleanup();
+        await Promise.all(files.map((file) => rm(file, { force: true })));
+      }
+    },
+  );
+}
+
+test("shared Claude picker opens a recent session in a project new to Paseo", async ({ page }) => {
+  test.skip(process.platform === "win32", "The ownership probe runs an executable script");
+  const folder = await createTempDirectory("first-visit-");
+  const id = "00000000-0000-4000-8000-000000000045";
+  const prompt = "Prepare a changelog for the new project";
+  const file = await writeClaudeFixture(
+    { id, cwd: folder.path, title: "First release", prompt, answer: "Ready for review." },
+    new Date(),
+  );
+  try {
+    const flow = new ImportSessionFlow(page);
+    await flow.openWorkspace(scenario.project.workspaceId, { width: 1280, height: 844 });
+    await flow.revealNewWorkspaceEntryPoint();
+    await page
+      .getByTestId("claude-session-" + id)
+      .filter({ visible: true })
+      .click();
+    const workspaceId = await flow.expectImportedIntoNewWorkspace({
+      existingWorkspaceId: scenario.project.workspaceId,
+      userText: prompt,
+    });
+    await expectComposerEditable(page);
+    const { entries } = await client.fetchWorkspaces();
+    expect(
+      entries.filter((entry) => entry.workspaceDirectory === folder.path).map((entry) => entry.id),
+    ).toEqual([workspaceId]);
+  } finally {
+    const { entries } = await client.fetchWorkspaces();
+    const project = entries.find((entry) => entry.workspaceDirectory === folder.path);
+    if (project) await client.removeProject(project.projectId);
+    await rm(file, { force: true });
+    await folder.cleanup();
+  }
+});
