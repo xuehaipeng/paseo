@@ -117,6 +117,111 @@ describe("ClaudeAgentSession persisted history load", () => {
     rmSync(tempRoot, { recursive: true, force: true });
   });
 
+  test("lists a relocated Desktop fork only in its active worktree, even without a project directory", async () => {
+    vi.stubEnv("HOME", tempRoot);
+    vi.stubEnv("XDG_CONFIG_HOME", tempRoot);
+    vi.stubEnv("APPDATA", tempRoot);
+    const desktop =
+      process.platform === "darwin"
+        ? path.join(tempRoot, "Library", "Application Support")
+        : tempRoot;
+    const recordDir = path.join(desktop, "Claude", "claude-code-sessions", "active", "org");
+    const worktree = path.join(tempRoot, "worktree");
+    const project = claudeProjectDirSync(cwd, { configDir });
+    for (const dir of [recordDir, worktree, project]) mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      path.join(configDir, ".claude.json"),
+      JSON.stringify({
+        oauthAccount: { accountUuid: "active", organizationUuid: "org" },
+      }),
+    );
+    const parentId = "11111111-1111-4111-8111-111111111111";
+    const forkId = "22222222-2222-4222-8222-222222222222";
+    const parent = { sessionId: "local_parent", cliSessionId: parentId, cwd };
+    const fork = {
+      sessionId: "local_fork",
+      cliSessionId: forkId,
+      cwd: worktree,
+      worktreePath: worktree,
+      forkedFromSessionId: parent.sessionId,
+    };
+    for (const row of [parent, fork]) {
+      writeFileSync(path.join(recordDir, row.sessionId + ".json"), JSON.stringify(row));
+    }
+    const copied = JSON.stringify({
+      type: "user",
+      cwd,
+      sessionId: parentId,
+      message: { content: "Original prompt" },
+    });
+    const parentFile = path.join(project, parentId + ".jsonl");
+    const forkFile = path.join(project, forkId + ".jsonl");
+    writeFileSync(parentFile, copied);
+    fs.utimesSync(parentFile, 1, 1);
+    writeFileSync(forkFile, copied);
+    const resolveBinary = vi.fn(async () => process.execPath);
+    const client = new ClaudeAgentClient({ logger: pino({ level: "silent" }), resolveBinary });
+    const list = (directory: string) =>
+      client.listImportableSessions({ sharedClaude: true, cwd: directory, limit: 1, scanLimit: 1 });
+    const expected = expect.objectContaining({
+      providerHandleId: forkId,
+      forkedFrom: parentId,
+      cwd: worktree,
+    });
+    expect(await list(worktree)).toEqual([expected]);
+    expect(await list(cwd)).toEqual([expect.objectContaining({ providerHandleId: parentId })]);
+    await expect(client.validateClaudeSelection(forkId, worktree)).resolves.toBeDefined();
+    await expect(client.validateClaudeSelection(forkId, cwd)).rejects.toThrow(/does not belong/);
+    expect(resolveBinary).not.toHaveBeenCalled();
+
+    // A newer copy left in the parent store must not displace the file Claude will resume.
+    const activeProject = claudeProjectDirSync(worktree, { configDir });
+    mkdirSync(activeProject, { recursive: true });
+    const preferred = path.join(activeProject, forkId + ".jsonl");
+    writeFileSync(
+      preferred,
+      copied + "\n" + JSON.stringify({ type: "custom-title", customTitle: "Active fork" }),
+    );
+    fs.utimesSync(preferred, 2, 2);
+    expect((await list(worktree))[0]?.title).toBe("Active fork");
+    const all = await client.listImportableSessions({ sharedClaude: true });
+    expect(all.filter((row) => row.providerHandleId === forkId)).toEqual([
+      expect.objectContaining({ title: "Active fork", cwd: worktree }),
+    ]);
+    writeFileSync(
+      path.join(recordDir, "local_fork.json"),
+      JSON.stringify({ ...fork, isArchived: true }),
+    );
+    expect(await list(worktree)).toEqual([]);
+    expect(fs.readFileSync(forkFile, "utf8")).toBe(copied);
+  });
+
+  test("prefers the CLI fork's own working directory over copied parent rows", async () => {
+    vi.stubEnv("HOME", tempRoot);
+    vi.stubEnv("XDG_CONFIG_HOME", tempRoot);
+    vi.stubEnv("APPDATA", tempRoot);
+    const project = claudeProjectDirSync(cwd, { configDir });
+    mkdirSync(project, { recursive: true });
+    const parentId = "11111111-1111-4111-8111-111111111111";
+    const forkId = "22222222-2222-4222-8222-222222222222";
+    writeFileSync(
+      path.join(project, forkId + ".jsonl"),
+      [
+        { type: "user", sessionId: parentId, cwd: tempRoot, message: { content: "parent" } },
+        { type: "user", sessionId: forkId, cwd, message: { content: "fork" } },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n"),
+    );
+    const client = new ClaudeAgentClient({ logger: pino({ level: "silent" }) });
+    const sessions = await client.listImportableSessions({ cwd, sharedClaude: true });
+    expect(sessions).toEqual([expect.objectContaining({ providerHandleId: forkId, cwd })]);
+    await expect(client.validateClaudeSelection(forkId, cwd)).resolves.toBeDefined();
+    await expect(client.validateClaudeSelection(forkId, tempRoot)).rejects.toThrow(
+      /does not belong/,
+    );
+  });
+
   test("uses the active Desktop profile and native fork ID without changing Desktop metadata", async () => {
     const root = path.join(tempRoot, "desktop");
     const dir = path.join(root, "claude-code-sessions");
