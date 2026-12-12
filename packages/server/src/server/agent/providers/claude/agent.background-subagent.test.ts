@@ -962,6 +962,59 @@ async function createPumpedClaudeSession() {
   return { session, push, stop, startTurn, init, result };
 }
 
+test("shows a delivered peer once before its autonomous reply and skips replayed input", async () => {
+  const { session, push, init, result } = await createPumpedClaudeSession();
+  const events: AgentStreamEvent[] = [];
+  const unsubscribe = session.subscribe((event) => events.push(event));
+  try {
+    await session.listCommands!();
+    await push(init);
+    const input = {
+      type: "user",
+      uuid: "echo",
+      isReplay: true,
+      message: { role: "user", content: "private envelope" },
+    };
+    await push(input);
+    const delivery = {
+      ...input,
+      uuid: "peer",
+      isSynthetic: true,
+      origin: {
+        kind: "peer",
+        from: "uds:/private/socket",
+        name: "reviewer",
+        body: "Context",
+        verifiedLocal: true,
+      },
+    };
+    await push(delivery);
+    await push(delivery);
+    await push({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text: "Thanks" }] },
+    });
+    await push({ ...delivery, uuid: "queued" });
+    await push(result);
+    await push({ type: "system", subtype: "session_state_changed", state: "idle" });
+    const items = events.flatMap((e) => (e.type === "timeline" ? [e.item] : []));
+    expect(items).toMatchObject([
+      {
+        type: "tool_call",
+        name: "agent_message",
+        callId: "claude-session-peer:peer",
+        detail: { label: "reviewer", text: "Context" },
+      },
+      { type: "assistant_message", text: "Thanks" },
+      { type: "tool_call", name: "agent_message", callId: "claude-peer:queued" },
+    ]);
+    expect(JSON.stringify(items)).not.toContain("private");
+  } finally {
+    unsubscribe();
+    await session.close();
+  }
+});
+
 test("Claude delivers an autonomous reply after listing commands without a prompt", async () => {
   const { session, push, init, result } = await createPumpedClaudeSession();
   const events: AgentStreamEvent[] = [];

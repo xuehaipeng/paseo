@@ -1378,6 +1378,33 @@ describe.each(TIMELINE_CONTRACT_BACKENDS)("provider history over a $name backend
     expect(tail).toMatchObject({ epoch: first.head.epoch, startSeq: 1, endSeq: 4 });
   });
 
+  it("appends peer-initiated turns once without promoting queued deliveries to turns", async () => {
+    const card = (callId: string, text: string): TimelineEntry => ({
+      item: {
+        type: "tool_call",
+        name: "agent_message",
+        callId,
+        status: "completed",
+        error: null,
+        detail: { type: "plain_text", icon: "bot", label: "reviewer", text },
+      },
+    });
+    const history = [prompt("a"), reply("A")];
+    const { timeline } = await owned(history);
+    history.push(card("claude-peer:queued", "in flight"));
+    expect(await timeline.reconcileProviderHistory(scope, history)).toEqual({ kind: "unchanged" });
+    history.push(card("claude-session-peer:new", "follow up"), reply("B"));
+    expect(await timeline.reconcileProviderHistory(scope, history)).toMatchObject({
+      kind: "appended",
+    });
+    expect(await timeline.reconcileProviderHistory(scope, history)).toEqual({ kind: "unchanged" });
+    expect(texts(await timeline.readRows(scope))).toEqual(["a", "A", "tool_call", "B"]);
+    history[3] = card("claude-session-peer:new", "replaced");
+    expect(await timeline.reconcileProviderHistory(scope, history)).toMatchObject({
+      kind: "diverged",
+    });
+  });
+
   it("acknowledges provider prompts that replay with a client ID", async () => {
     const timeline = new AgentTimeline(new DeferredTimelineBackend(create()));
     const steer = (id: string): TimelineEntry => ({

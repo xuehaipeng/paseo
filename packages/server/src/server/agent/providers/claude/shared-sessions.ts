@@ -430,12 +430,71 @@ const desktopProcess = z.object({
   entrypoint: z.literal("claude-desktop"),
 });
 
-async function holdsDesktopSession(file: string, pid: number, id: string) {
+function processExists(pid: number) {
   try {
     process.kill(pid, 0);
+    return true;
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ESRCH") return false;
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH");
   }
+}
+
+// Claude removes the team roster on shutdown. Child .meta.json files can
+// survive a clean exit without a finished marker, so they cannot prove liveness.
+const teamRoster = z.object({
+  leadSessionId: z.string(),
+  leadProcess: z.object({ pid: z.number().int().positive().max(2147483647) }),
+  members: z.array(
+    z.object({ agentType: z.string().optional(), backendType: z.string().optional() }),
+  ),
+});
+
+async function hasLiveTeammates(file: string, id: string) {
+  try {
+    const fd = await open(
+      file,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | constants.O_NONBLOCK,
+    );
+    try {
+      const info = await fd.stat();
+      if (!info.isFile() || info.size > 1024 * 1024) return false;
+      const text = await fd.readFile("utf8");
+      if (!text.includes(id)) return false;
+      const roster = teamRoster.safeParse(JSON.parse(text));
+      return (
+        roster.success &&
+        roster.data.leadSessionId === id &&
+        roster.data.members.some(
+          (m) => m.backendType === "in-process" && m.agentType !== "team-lead",
+        ) &&
+        processExists(roster.data.leadProcess.pid)
+      );
+    } finally {
+      await fd.close();
+    }
+  } catch {
+    // Team directories can belong to unrelated sessions or vanish mid-probe.
+    // The independent Claude and Desktop writer checks still apply.
+    return false;
+  }
+}
+
+async function assertTeamAvailable(env: NodeJS.ProcessEnv, id: string) {
+  const dir = path.join(claudeConfigDir(env), "teams");
+  const teams = (await children(dir)).filter((entry) => entry.isDirectory());
+  const active = await Promise.all(
+    teams.map(({ name }) =>
+      readSlot(() => hasLiveTeammates(path.join(dir, name, "config.json"), id)),
+    ),
+  );
+  if (active.some(Boolean))
+    throw new Error(
+      "Finish and shut down in-process teammates in Claude Code before switching apps. Resuming the lead cannot restore them.",
+    );
+}
+
+async function holdsDesktopSession(file: string, pid: number, id: string) {
+  if (!processExists(pid)) return false;
   try {
     const fd = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     try {
@@ -678,6 +737,7 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
       if (record) await checkDesktopAccount(catalog.profile, probeDir);
       // The previous writer can finish and exit while the CLI is listing processes.
       // Inspect the transcript only once that probe has returned.
+      await assertTeamAvailable(env, sessionId);
       assertClaudeAvailable(await run(["agents", "--json"], probeDir), sessionId, cwd, ownPid);
       await assertDesktopAvailable(env, sessionId, ownPid);
       await catalog.assertCurrentProfile();

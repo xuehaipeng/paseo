@@ -4,6 +4,22 @@ import { ClaudeRuntimeSafety } from "./runtime-safety.js";
 
 const message = (value: unknown) => value as SDKMessage;
 
+test("keeps the runtime from peer wakeup until Claude announces idle", () => {
+  const runtime = new ClaudeRuntimeSafety();
+  const setState = (state: string) =>
+    runtime.observe(message({ type: "system", subtype: "session_state_changed", state }));
+  setState("running");
+  expect(runtime.canStopRuntime()).toBe(false);
+  runtime.observe(message({ type: "system", subtype: "background_tasks_changed", tasks: [] }));
+  setState("requires_action");
+  expect(runtime.canStopRuntime()).toBe(false);
+  setState("idle");
+  expect(runtime.canStopRuntime()).toBe(true);
+  setState("running");
+  runtime.reset();
+  expect(runtime.canStopRuntime()).toBe(true);
+});
+
 test("enriches only live tasks with their correlated launch metadata", () => {
   const runtime = new ClaudeRuntimeSafety();
   runtime.observe(

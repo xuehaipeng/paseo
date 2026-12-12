@@ -18,6 +18,7 @@ import { claudeProjectDirSync } from "./project-dir.js";
 import {
   readDesktopSessions,
   assertClaudeAvailable,
+  claudeSessionSharing,
   readClaudeTail,
   claudeChildRevision,
   verifyClaudeSnapshot,
@@ -635,6 +636,37 @@ describe("ClaudeAgentSession persisted history load", () => {
     },
   );
 
+  test.skipIf(process.platform === "win32")(
+    "requires a live in-process team to shut down before handoff",
+    async () => {
+      const sessionId = "00000000-0000-4000-8000-000000000321";
+      const dir = path.join(configDir, "teams", "custom-name");
+      mkdirSync(dir, { recursive: true });
+      const executable = path.join(tempRoot, "claude");
+      writeFileSync(executable, "#!/bin/sh\necho '[]'\n", { mode: 0o755 });
+      const sharing = claudeSessionSharing(
+        { CLAUDE_CONFIG_DIR: configDir },
+        async () => executable,
+      );
+      const inspect = () => sharing.inspect({ cwd, sessionId, fresh: true });
+      const lead = { agentType: "team-lead", backendType: "in-process" };
+      const member = { agentType: "general-purpose", backendType: "in-process" };
+      const roster = (leadSessionId: string, pid: number, members: (typeof lead)[]) =>
+        writeFileSync(
+          path.join(dir, "config.json"),
+          JSON.stringify({ leadSessionId, leadProcess: { pid }, members }),
+        );
+      roster(sessionId, process.pid, [lead, member]);
+      await expect(inspect()).rejects.toThrow(/in-process teammates/);
+      roster(sessionId, process.pid, [lead]);
+      await expect(inspect()).resolves.toMatchObject({ tail: undefined });
+      roster(sessionId, 2147483647, [lead, member]);
+      await expect(inspect()).resolves.toMatchObject({ tail: undefined });
+      roster(sessionId.replace("321", "322"), process.pid, [lead, member]);
+      await expect(inspect()).resolves.toMatchObject({ tail: undefined });
+    },
+  );
+
   test.skipIf(process.platform === "win32").each(["new turn", "rewritten prompt", "metadata"])(
     "rechecks a shared session after the ownership probe (%s)",
     async (change) => {
@@ -696,6 +728,9 @@ echo '[]'
         if (change === "metadata") {
           await collectSessionTurnEvents(session, "go ahead");
           expect(queryFactory).toHaveBeenCalledTimes(1);
+          expect(queryFactory.mock.calls[0]?.[0].options.extraArgs).toMatchObject({
+            "replay-user-messages": null,
+          });
           return;
         }
         await expect(session.startTurn("stale")).rejects.toThrow(/Continue in Paseo/);

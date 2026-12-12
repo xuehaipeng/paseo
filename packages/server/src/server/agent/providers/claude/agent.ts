@@ -1727,6 +1727,7 @@ function isSyntheticUserEntry(entry: unknown): boolean {
   return (
     candidate.isSynthetic === true ||
     candidate.isMeta === true ||
+    recordedTeammateEnvelope(candidate) !== null ||
     candidate.noCommandRan === true ||
     Boolean(candidate.toolUseResult)
   );
@@ -2893,6 +2894,7 @@ class ClaudeAgentSession implements AgentSession {
    * cleared by the turn's result or an idle session state. See observeMainTurnBracket.
    */
   private mainTurnInFlight = false;
+  private mainTurnHasOutput = false;
   private foregroundHasVisibleActivity = false;
   private activeTurnHasAssistantText = false;
   /**
@@ -4212,6 +4214,7 @@ class ClaudeAgentSession implements AgentSession {
     }
     if (
       message.type === "user" &&
+      !("isReplay" in message && message.isReplay) &&
       !isSyntheticUserEntry(message) &&
       !isToolResultUserEntry(message)
     ) {
@@ -4579,15 +4582,26 @@ class ClaudeAgentSession implements AgentSession {
     return this.shared ? { additionalDirectories: this.shared.additionalDirectories } : {};
   }
 
-  private async buildOptions(permissionMode: PermissionMode): Promise<ClaudeOptions> {
-    const { thinking, effort } = this.resolveThinkingConfig();
-    const appendedSystemPrompt = this.buildAppendedSystemPrompt();
+  private buildProviderOptions(): ClaudeProviderOptions {
     const {
       fast_mode: _fastMode,
       ultracode: _ultracode,
       ...sdkProviderOptions
     } = this.config.providerOptions;
-    const providerOptions = applyClaudeToolPolicy(sdkProviderOptions, this.config.toolPolicy);
+    // Claude only emits the incoming peer's user frame with this flag.
+    // Its UUID also identifies the delivery in the saved transcript.
+    if (this.shared)
+      sdkProviderOptions.extraArgs = {
+        ...sdkProviderOptions.extraArgs,
+        "replay-user-messages": null,
+      };
+    return applyClaudeToolPolicy(sdkProviderOptions, this.config.toolPolicy);
+  }
+
+  private async buildOptions(permissionMode: PermissionMode): Promise<ClaudeOptions> {
+    const { thinking, effort } = this.resolveThinkingConfig();
+    const appendedSystemPrompt = this.buildAppendedSystemPrompt();
+    const providerOptions = this.buildProviderOptions();
     const settingsOptions = await this.buildSettingsOptions(providerOptions);
     const sdkEnv = this.harnessEnvironment;
 
@@ -5124,7 +5138,7 @@ class ClaudeAgentSession implements AgentSession {
           messageType: message.type,
           messageSubtype: "subtype" in message ? message.subtype : undefined,
           messageUuid: "uuid" in message ? message.uuid : undefined,
-          rawEvent: message,
+          rawEvent: traceableClaudeMessage(message),
         },
         "provider.claude.raw_event",
       );
@@ -5243,7 +5257,10 @@ class ClaudeAgentSession implements AgentSession {
       this.mainTurnInFlight = false;
       return;
     }
+    if (message.type === "assistant" && !readClaudeParentToolUseId(message))
+      this.mainTurnHasOutput = true;
     if (isClaudeTurnInit(message)) {
+      this.mainTurnHasOutput = false;
       this.mainTurnInFlight = true;
       // A new turn has begun, so the interrupted one is over. An interrupt that landed after its
       // turn had already ended gets no result, and the leftover flag would swallow this turn's.
@@ -5331,7 +5348,7 @@ class ClaudeAgentSession implements AgentSession {
         turnId: turnId ?? undefined,
         messageType: message.type,
         identifiers,
-        rawEvent: message,
+        rawEvent: traceableClaudeMessage(message),
       },
       "provider.claude.parsed_event",
     );
@@ -5909,10 +5926,32 @@ class ClaudeAgentSession implements AgentSession {
     }
   }
 
+  private appendReplayedDelivery(
+    message: Extract<SDKMessage, { type: "user" }>,
+    events: AgentStreamEvent[],
+  ): void {
+    // Normal prompts were already emitted on submit. Never treat Claude's
+    // synthetic peer envelope as a human prompt or rewind target.
+    const origin = peerOrigin(message);
+    const id = readNonEmptyString(message.uuid);
+    if (!origin || !id || this.emittedUserMessageIds.has(id) || readClaudeParentToolUseId(message))
+      return;
+    // A peer that arrives between tool calls is saved as a queued_command
+    // attachment. Its replay frame still looks like a standalone delivery.
+    const item = peerMessageCard(origin, id, this.mainTurnHasOutput ? "queued" : "root");
+    if (!item) return;
+    this.rememberEmittedUserMessageId(id);
+    events.push({ type: "timeline", item, provider: "claude" });
+  }
+
   private async appendUserMessageEvents(
     message: Extract<SDKMessage, { type: "user" }>,
     events: AgentStreamEvent[],
   ): Promise<void> {
+    if ("isReplay" in message && message.isReplay && !isToolResultUserEntry(message)) {
+      this.appendReplayedDelivery(message, events);
+      return;
+    }
     if (isSyntheticUserEntry(message)) {
       return;
     }
@@ -7870,7 +7909,46 @@ function readGoalAcknowledgement(entry: ClaudeHistoryEntry): AgentTimelineItem |
 // Claude Code 2.1.346 records SendMessage deliveries as metadata. Only the
 // structured origin distinguishes them from reminders and user-quoted messages.
 function readClaudeDelivery(entry: ClaudeHistoryEntry): AgentTimelineItem | null {
-  return readClaudeAgentMessage(entry) ?? readSteeredPromptHistoryItem(entry);
+  return (
+    readClaudeAgentMessage(entry) ??
+    readRecordedTeammate(entry) ??
+    readSteeredPromptHistoryItem(entry)
+  );
+}
+
+// Interactive 2.1.346 saves in-process results without origin or isMeta.
+// Require Claude's recorded row marker so a user quoting the XML stays a prompt.
+function recordedTeammateEnvelope(entry: Record<string, unknown>): string | null {
+  if (entry.type !== "user" || entry.rowSource !== "recorded" || entry.origin || entry.promptSource)
+    return null;
+  const content = toObjectRecord(entry.message)?.content;
+  return typeof content === "string" &&
+    content.startsWith("Another Claude session sent a message:\n<teammate-message ")
+    ? content
+    : null;
+}
+
+function readRecordedTeammate(entry: ClaudeHistoryEntry): AgentTimelineItem | null {
+  const envelope = recordedTeammateEnvelope(entry);
+  const id = readNonEmptyString(entry.uuid);
+  if (!envelope || !id) return null;
+  const header = /\n<teammate-message teammate_id="([^"\n]+)"[^>]*>\n/.exec(envelope);
+  const end = envelope.lastIndexOf("\n</teammate-message>");
+  if (!header || end < 0) return null;
+  const label = header[1];
+  const body = envelope.slice(header.index + header[0].length, end).trim();
+  if (!body) return null;
+  let text = body;
+  if (body.startsWith("{")) {
+    try {
+      const notice = toObjectRecord(JSON.parse(body));
+      if (notice?.type === "idle_notification" && notice.from === label)
+        text = readNonEmptyString(notice.result) ?? "Teammate is idle";
+    } catch {
+      // Teammates can also send free-form text.
+    }
+  }
+  return claudeMessageCard("claude-session-peer:" + id, label, text);
 }
 
 function readClaudeAgentMessage(entry: ClaudeHistoryEntry): AgentTimelineItem | null {
@@ -7883,11 +7961,8 @@ function readClaudeAgentMessage(entry: ClaudeHistoryEntry): AgentTimelineItem | 
   if (!origin || !id) return null;
   if (origin.kind === "coordinator") return readCoordinatorPrompt(entry, id);
   if (origin.kind !== "peer") return null;
-  // A queued attachment lands inside a turn. A standalone peer delivery
-  // can start a fresh turn in a child resumed by its parent.
-  const prefix =
-    entry.type === "user" && entry.isSidechain === true ? "claude-peer-turn:" : "claude-peer:";
-  return peerMessageCard(origin, prefix + id);
+  if (attachment) return peerMessageCard(origin, id, "queued");
+  return peerMessageCard(origin, id, entry.isSidechain ? "child" : "root");
 }
 
 function readCoordinatorPrompt(entry: ClaudeHistoryEntry, id: string): AgentTimelineItem | null {
@@ -7903,14 +7978,42 @@ function readCoordinatorPrompt(entry: ClaudeHistoryEntry, id: string): AgentTime
   return text ? { type: "user_message", text, messageId: id } : null;
 }
 
+function traceableClaudeMessage(message: SDKMessage) {
+  // Hold notifications carry the sender address and PID outside origin.
+  if (toObjectRecord(message)?.subtype === "peer_message_hold") return undefined;
+  return peerOrigin(message) ? undefined : message;
+}
+
+function peerOrigin(message: SDKMessage) {
+  const origin = toObjectRecord(toObjectRecord(message)?.origin);
+  return origin?.kind === "peer" ? origin : null;
+}
+
 function peerMessageCard(
   origin: Record<string, unknown>,
-  callId: string,
+  id: string,
+  position: "root" | "child" | "queued",
 ): AgentTimelineItem | null {
   const senderTaskId = readNonEmptyString(origin.senderTaskId);
   const text = readNonEmptyString(origin.body);
-  if (!senderTaskId || !text) return null;
-  const label = readNonEmptyString(origin.name) ?? readNonEmptyString(origin.from) ?? senderTaskId;
+  if (!text || (!senderTaskId && (origin.verifiedLocal !== true || position === "child")))
+    return null;
+  // For independent sessions "from" is a socket address, never a display name.
+  const label =
+    readNonEmptyString(origin.name) ??
+    (senderTaskId ? (readNonEmptyString(origin.from) ?? senderTaskId) : "Claude Code");
+  let prefix = "claude-peer:";
+  if (position === "child") prefix = "claude-peer-turn:";
+  if (position === "root" && !senderTaskId) prefix = "claude-session-peer:";
+  return claudeMessageCard(prefix + id, label, text, senderTaskId);
+}
+
+function claudeMessageCard(
+  callId: string,
+  label: string,
+  text: string,
+  senderTaskId?: string | null,
+): AgentTimelineItem {
   // A native task id cannot open a Paseo agent. Use a labeled message card
   // instead of a navigation link to an unrelated managed agent.
   return {
@@ -7919,7 +8022,7 @@ function peerMessageCard(
     name: "agent_message",
     status: "completed",
     error: null,
-    metadata: { senderTaskId },
+    ...(senderTaskId ? { metadata: { senderTaskId } } : {}),
     detail: { type: "plain_text", icon: "bot", label, text },
   };
 }
