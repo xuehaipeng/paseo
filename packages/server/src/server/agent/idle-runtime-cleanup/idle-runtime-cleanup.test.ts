@@ -70,18 +70,63 @@ test("explicit Claude release ignores the idle timer and keeps queue, child and 
   expect(child.closed).toBe(false);
 });
 
+test.each([false, true])(
+  "Claude handoff checks through a closed child (parent closed = %s)",
+  async (closed) => {
+    const { runtime, runtimes, cleanup, protectedIds } = scenario(false);
+    runtime.provider = "claude";
+    runtime.closed = closed;
+    const child = new Runtime("child");
+    child.closed = true;
+    child.parentAgentId = runtime.id;
+    const grandchild = new Runtime("grandchild");
+    grandchild.parentAgentId = child.id;
+    runtimes.push(child, grandchild);
+    const release = () => cleanup.release(runtime.id, runtime.id);
+    grandchild.busy = true;
+    expect(await release()).toBe(false);
+    grandchild.busy = false;
+    grandchild.probe = async () => false;
+    expect(await release()).toBe(false);
+    grandchild.probe = async () => true;
+    protectedIds.add(child.id);
+    expect(await release()).toBe(false);
+    protectedIds.clear();
+    expect(runtime.closed).toBe(closed);
+    expect(await release()).toBe(true);
+    expect(grandchild.closed).toBe(false);
+  },
+);
+
+test("Claude handoff rechecks queued work after closing the writer", async () => {
+  const { runtime, cleanup, protect } = scenario(false);
+  runtime.provider = "claude";
+  runtime.finishClose = async () => protect(true);
+  expect(await cleanup.release(runtime.id, runtime.id)).toBe(false);
+  expect(runtime.closed).toBe(true);
+  protect(false);
+  expect(await cleanup.release(runtime.id, runtime.id)).toBe(true);
+});
+
 function scenario(enabled = true) {
   const runtime = new Runtime();
   const runtimes = [runtime];
   let time = 0;
   let protectedCaller = false;
+  const protectedIds = new Set<string>();
   let tick!: () => void;
   const cleanup = createIdleRuntimeCleanup({
     enabled,
     logger: createTestLogger(),
     now: () => time,
     runtimes: () => runtimes.filter((item) => !item.closed).map((item) => item.capture()),
-    isProtected: () => protectedCaller,
+    storedParents: () =>
+      new Map(
+        runtimes.flatMap((item) =>
+          item.parentAgentId ? [[item.id, item.parentAgentId] as const] : [],
+        ),
+      ),
+    isProtected: (id) => protectedCaller || protectedIds.has(id),
     schedule: (callback, interval) => {
       expect(interval).toBe(60_000);
       tick = callback;
@@ -94,6 +139,7 @@ function scenario(enabled = true) {
     runtimes,
     cleanup,
     tick: () => tick(),
+    protectedIds,
     protect: (value: boolean) => {
       protectedCaller = value;
     },

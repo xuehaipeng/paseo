@@ -13,10 +13,17 @@ export interface RuntimeCleanupCandidate {
   canStopRuntime?(): Promise<boolean>;
   closeIfEligible(revalidate: () => boolean): Promise<boolean>;
 }
+export type ClaudeRuntimeRelease = (
+  agentId: string,
+  sessionId: string,
+  options: { outgoing: boolean },
+) => Promise<boolean>;
+
 interface Options {
   enabled: boolean;
   runtimes(): readonly RuntimeCleanupCandidate[];
-  isProtected?(agentId: string): boolean;
+  storedParents?(): ReadonlyMap<string, string>;
+  isProtected?(agentId: string, options?: { includeHeld: boolean }): boolean;
   logger: Pick<Logger, "debug" | "info" | "warn">;
   now?: () => number;
   schedule?: (tick: () => void, intervalMs: number) => () => void;
@@ -50,6 +57,26 @@ export function createIdleRuntimeCleanup(options: Options) {
       }
     }
     return [...family.values()];
+  }
+  function handoffFamily(agentId: string) {
+    const all = options.runtimes();
+    const parents = new Map(options.storedParents?.());
+    // Live labels take precedence while a relabel is being persisted.
+    for (const member of all) {
+      if (member.parentAgentId) parents.set(member.agentId, member.parentAgentId);
+      else parents.delete(member.agentId);
+    }
+    const children = new Map<string, string[]>();
+    for (const [child, parent] of parents) {
+      const siblings = children.get(parent) ?? [];
+      siblings.push(child);
+      children.set(parent, siblings);
+    }
+    const ids = new Set([agentId]);
+    for (const id of ids) {
+      for (const child of children.get(id) ?? []) ids.add(child);
+    }
+    return { ids, live: all.filter((member) => ids.has(member.agentId)) };
   }
   function baselineAllows(family: readonly RuntimeCleanupCandidate[]) {
     return family.every((runtime) => runtime.isEligible() && !isProtected(runtime.agentId));
@@ -155,25 +182,32 @@ export function createIdleRuntimeCleanup(options: Options) {
     sweep,
     // An explicit handoff skips the idle timer, never the permission, queue,
     // descendant and provider checks that protect a running conversation.
-    async release(agentId: string, sessionId: string) {
-      const all = options.runtimes();
-      const root = all.find((item) => item.agentId === agentId);
-      if (!root)
+    async release(agentId: string, sessionId: string, { outgoing } = { outgoing: true }) {
+      const { ids, live } = handoffFamily(agentId);
+      const root = live.find((member) => member.agentId === agentId);
+      if (root && (root.sessionId !== sessionId || root.provider !== "claude")) return false;
+      const unprotected = () =>
+        !stopped && !Array.from(ids).some((id) => isProtected(id, { includeHeld: outgoing }));
+      const ready = () => unprotected() && live.every((member) => member.isEligible());
+      if (!ready() || !(await providersAllow(live, ready))) return false;
+      function stillSafe(expected: readonly RuntimeCleanupCandidate[]) {
+        const current = handoffFamily(agentId);
         return (
-          !stopped && !isProtected(agentId) && !all.some((item) => item.parentAgentId === agentId)
+          current.ids.size === ids.size &&
+          Array.from(current.ids).every((id) => ids.has(id)) &&
+          current.live.length === expected.length &&
+          current.live.every((item) =>
+            expected.some((prior) => prior.identity === item.identity),
+          ) &&
+          unprotected() &&
+          expected.every((member) => member.isEligible())
         );
-      if (root.sessionId !== sessionId || root.provider !== "claude") return false;
-      const family = familyOf(root, all);
-      const current = () => !stopped && baselineAllows(family);
-      if (!current() || !(await providersAllow(family, current))) return false;
-      return root.closeIfEligible(() => {
-        const currentFamily = familyOf(root, options.runtimes());
-        return (
-          current() &&
-          currentFamily.length === family.length &&
-          currentFamily.every((item) => family.some((prior) => prior.identity === item.identity))
-        );
-      });
+      }
+      if (!root) return stillSafe(live);
+      if (!(await root.closeIfEligible(() => stillSafe(live)))) return false;
+      // Closing the provider is asynchronous. A newly queued send or working
+      // descendant must keep ownership in Paseo even if the writer has stopped.
+      return stillSafe(live.filter((member) => member !== root));
     },
     setEnabled(value: boolean) {
       if (enabled === value) return;

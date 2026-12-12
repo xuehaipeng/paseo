@@ -34,7 +34,7 @@ Paseo also checks conversations you start here. If you continue one in Claude be
 
 Finish the turn and close the session in Claude Code before sending from Paseo. An idle Claude window can still hold an older copy of the conversation. If Paseo reports an open writer or an incomplete reply, finish the work in Claude and try again.
 
-Open **Claude Code …** above the composer to switch apps. Finish pending approvals, messages and child tasks first.
+Open **Claude Code …** above the composer to switch apps. Resolve pending approvals and let child tasks finish first. Send or withdraw queued messages, including any paused by **Stop**. Check delegated agents too, even if the agent that started them has closed.
 
 - **Continue in Claude Desktop** asks the host to open the session in Claude Desktop’s Code tab. Use a subscription sign-in on the host with the same account and organization in both apps.
 - **Continue in terminal** copies a resume command. Run it in the original directory on the host.

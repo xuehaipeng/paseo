@@ -265,10 +265,14 @@ export interface AgentMessageDelivery {
     listener: (message: { recipientId: string; id: string }) => void | Promise<void>,
   ): () => void;
   /**
-   * Messages and dispatches that will proceed without a new prompt. Held messages do not count.
+   * Messages and dispatches that will proceed without a new prompt. Include Stop-held
+   * messages when checking whether the user can hand the session to another app.
    * Pass `{ includeNotifications: false }` to exclude finish notices (`agent-notification`).
    */
-  hasPending(recipientId: string, options?: { includeNotifications?: boolean }): boolean;
+  hasPending(
+    recipientId: string,
+    options?: { includeNotifications?: boolean; includeHeld?: boolean },
+  ): boolean;
   /** True when an unheld queued message is ready to drain as soon as the current turn finishes. */
   hasReadyFollowUp(recipientId: string): boolean;
   /** Wake the recipient's queue immediately after its foreground turn finishes. */
@@ -1591,7 +1595,7 @@ export function createAgentMessageDelivery(dependencies: Dependencies): AgentMes
     },
     hasPending(recipientId, options) {
       const inbox = inboxes.get(recipientId);
-      if (!inbox || inbox.phase === "held") return false;
+      if (!inbox || (inbox.phase === "held" && !options?.includeHeld)) return false;
       if (options?.includeNotifications === false) {
         return inbox.messages.some((message) => message.source?.kind !== "agent-notification");
       }

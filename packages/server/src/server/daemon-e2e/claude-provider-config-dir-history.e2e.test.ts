@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import pino from "pino";
+import { PARENT_AGENT_ID_LABEL } from "@getpaseo/protocol/agent-labels";
+import { createTestAgentClient } from "../test-utils/fake-agent-client.js";
 import { ClaudeAgentClient } from "../agent/providers/claude/agent.js";
 import fs, {
   readFileSync,
@@ -96,7 +98,9 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
     daemon = await createTestPaseoDaemon({
       paseoHomeRoot,
       cleanup: false,
-      ...(provider ? { agentClients: { claude: provider } } : {}),
+      ...(provider
+        ? { agentClients: { claude: provider, codex: createTestAgentClient("codex") } }
+        : {}),
       providerOverrides: {
         [PROVIDER_ID]: {
           extends: "claude",
@@ -175,49 +179,120 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
     expect(queryFactory).not.toHaveBeenCalled();
   });
 
+  function handoffFixture() {
+    const nativeId = "00000000-0000-4000-8000-000000000123";
+    const executable = path.join(tempRoot, "claude");
+    writeFileSync(
+      executable,
+      "#!/bin/sh\ncase \"$1\" in\n agents) echo '[]';;\n --desktop) exit 1;;\n *) echo '2.1.346';;\nesac\n",
+      { mode: 0o755 },
+    );
+    const provider = new ClaudeAgentClient({
+      logger: pino({ level: "silent" }),
+      resolveBinary: async () => executable,
+      resolveVersion: async () => "2.1.346",
+      runtimeSettings: {
+        env: { CLAUDE_CONFIG_DIR: providerConfigDir },
+        command: { mode: "replace", argv: [executable] },
+      },
+      queryFactory() {
+        throw new Error("Reading and transferring history must not start a query");
+      },
+    });
+    const file = path.join(
+      claudeProjectDirSync(cwd, { configDir: providerConfigDir }),
+      nativeId + ".jsonl",
+    );
+    const turn = (i: number) =>
+      [
+        {
+          type: "user",
+          uuid: "prompt" + i,
+          parentUuid: i === 1 ? null : "reply" + (i - 1),
+          message: { role: "user", content: "question " + i },
+        },
+        {
+          type: "assistant",
+          uuid: "reply" + i,
+          parentUuid: "prompt" + i,
+          message: { role: "assistant", content: "answer " + i, stop_reason: "end_turn" },
+        },
+      ]
+        .map((entry) => JSON.stringify({ ...entry, sessionId: nativeId, cwd }) + "\n")
+        .join("");
+
+    writeFileSync(file, turn(1));
+    return { nativeId, executable, provider, file, turn };
+  }
+
+  test.skipIf(process.platform === "win32")(
+    "keeps Claude in Paseo while a grandchild needs approval or has a Stop-held message",
+    async () => {
+      const { provider, nativeId, file, turn } = handoffFixture();
+      const c = await startDaemon(provider);
+      const agent = await c.importAgent({
+        providerId: "claude",
+        providerHandleId: nativeId,
+        cwd,
+        sharedClaude: true,
+        newWorkspace: true,
+      });
+      const manager = daemon!.daemon.agentManager;
+      const delegate = (parent: string) =>
+        manager.createAgent({ provider: "codex", cwd, modeId: "always-ask" }, undefined, {
+          workspaceId: agent.workspaceId,
+          labels: { [PARENT_AGENT_ID_LABEL]: parent },
+        });
+      const child = await delegate(agent.id);
+      const grandchild = await delegate(child.id);
+      await manager.closeAgent(child.id);
+      const transfer = (target: "desktop" | "terminal" | "sync" | "paseo") =>
+        c.transferClaudeSession(agent.id, nativeId, target);
+      const blocked = {
+        released: false,
+        error: expect.stringMatching(/pending messages, approvals and child tasks/),
+      };
+      await c.sendMessage(
+        grandchild.id,
+        'Request approval to run the command `printf "ok" > permission.txt`.',
+      );
+      const waiting = await c.waitForFinish(grandchild.id, 10000);
+      expect(waiting.final?.pendingPermissions).toHaveLength(1);
+      expect(await transfer("desktop")).toMatchObject(blocked);
+      expect(manager.getPendingPermissions(grandchild.id)).toHaveLength(1);
+      expect(manager.getAgent(agent.id)).not.toBeNull();
+
+      await c.sendMessage(grandchild.id, "Keep this queued", { activeTurnBehavior: "queue" });
+      await c.cancelAgent(grandchild.id);
+      await expect.poll(() => manager.getAgent(grandchild.id)?.lifecycle).toBe("idle");
+      const queued = await c.listAgentQueue(grandchild.id);
+      expect(queued.held).toBe(true);
+      expect(queued.items).toMatchObject([{ text: "Keep this queued" }]);
+      expect(await transfer("terminal")).toMatchObject(blocked);
+      await manager.closeAgent(agent.id);
+      expect(await transfer("desktop")).toMatchObject(blocked);
+      expect(await c.withdrawAgentQueueItem(grandchild.id, queued.items[0].id)).toMatchObject({
+        withdrawn: true,
+      });
+      expect(await transfer("desktop")).toMatchObject({
+        error: expect.stringMatching(/Desktop/),
+        released: true,
+      });
+      expect(await transfer("sync")).toMatchObject({ released: true, error: null });
+      await expect(c.sendMessage(agent.id, "do not reopen")).rejects.toThrow(/Continue in Paseo/);
+      expect(manager.getAgent(agent.id)).toBeNull();
+      expect(await transfer("paseo")).toMatchObject({ released: false, error: null });
+      expect(await transfer("terminal")).toMatchObject({ released: true, error: null });
+      expect(manager.getAgent(grandchild.id)).not.toBeNull();
+      expect(readFileSync(file, "utf8")).toBe(turn(1));
+    },
+    30000,
+  );
+
   test.skipIf(process.platform === "win32")(
     "shares a single Claude session across clients, release, restart and return",
     async () => {
-      const nativeId = "00000000-0000-4000-8000-000000000123";
-      const executable = path.join(tempRoot, "claude");
-      writeFileSync(
-        executable,
-        "#!/bin/sh\ncase \"$1\" in\n agents) echo '[]';;\n --desktop) exit 1;;\n *) echo '2.1.346';;\nesac\n",
-        { mode: 0o755 },
-      );
-      const provider = new ClaudeAgentClient({
-        logger: pino({ level: "silent" }),
-        resolveBinary: async () => executable,
-        resolveVersion: async () => "2.1.346",
-        runtimeSettings: {
-          env: { CLAUDE_CONFIG_DIR: providerConfigDir },
-          command: { mode: "replace", argv: [executable] },
-        },
-        queryFactory() {
-          throw new Error("Reading and transferring history must not start a query");
-        },
-      });
-      const file = path.join(
-        claudeProjectDirSync(cwd, { configDir: providerConfigDir }),
-        nativeId + ".jsonl",
-      );
-      const turn = (i: number) =>
-        [
-          {
-            type: "user",
-            uuid: "prompt" + i,
-            parentUuid: i === 1 ? null : "reply" + (i - 1),
-            message: { role: "user", content: "question " + i },
-          },
-          {
-            type: "assistant",
-            uuid: "reply" + i,
-            parentUuid: "prompt" + i,
-            message: { role: "assistant", content: "answer " + i, stop_reason: "end_turn" },
-          },
-        ]
-          .map((entry) => JSON.stringify({ ...entry, sessionId: nativeId, cwd }) + "\n")
-          .join("");
+      const { nativeId, executable, provider, file, turn } = handoffFixture();
       const children = path.join(path.dirname(file), nativeId, "subagents");
       mkdirSync(children, { recursive: true });
       const childFile = path.join(children, "agent-native-child.jsonl");
@@ -245,7 +320,6 @@ describe("daemon E2E - Claude history lives in the provider's CLAUDE_CONFIG_DIR"
           )
           .join("");
       writeFileSync(childFile, childTurn(1));
-      writeFileSync(file, turn(1));
       const first = await startDaemon(provider);
       const second = new DaemonClient({ url: "ws://127.0.0.1:" + daemon!.port + "/ws" });
       await second.connect();
