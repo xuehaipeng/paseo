@@ -2689,6 +2689,7 @@ class ClaudeContextUsageState {
 
 class ClaudeAgentSession implements AgentSession {
   private readonly shared?: SharedClaudeRuntime;
+  private canceledUserMessageId: string | null = null;
   claudeRuntime() {
     return {
       pid: this.childProcess?.pid,
@@ -2970,9 +2971,12 @@ class ClaudeAgentSession implements AgentSession {
         scope: this.shared.scope,
         ownPid: this.childProcess?.pid,
       });
+      const ownCancellation =
+        this.canceledUserMessageId !== null &&
+        current.canceledUserMessageId === this.canceledUserMessageId;
       if (
         this.closed ||
-        current.tail !== this.shared.tail ||
+        (!ownCancellation && current.tail !== this.shared.tail) ||
         current.file !== this.shared.file ||
         JSON.stringify(current.additionalDirectories) !==
           JSON.stringify(this.shared.additionalDirectories)
@@ -2980,6 +2984,8 @@ class ClaudeAgentSession implements AgentSession {
         throw new Error(
           "Claude history or environment changed. Continue in Paseo to refresh before sending.",
         );
+      this.shared.tail = current.tail;
+      this.canceledUserMessageId = null;
     }
   }
 
@@ -3030,6 +3036,7 @@ class ClaudeAgentSession implements AgentSession {
         return;
       }
       cancelIssued = true;
+      if (this.shared) this.canceledUserMessageId = sdkUserMessageId;
       if (this.cancelCurrentTurn === requestCancel) {
         this.cancelCurrentTurn = null;
       }

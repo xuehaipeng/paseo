@@ -204,6 +204,50 @@ describe("ClaudeAgentSession persisted history load", () => {
     await expect(readClaudeTail(file)).rejects.toThrow(/complete reply/);
   });
 
+  test.each([false, true])(
+    "settles canceled prompts (interrupted tool = %s) without accepting unfinished user messages",
+    async (tool) => {
+      const file = transcriptPath();
+      mkdirSync(path.dirname(file), { recursive: true });
+      const prompt = { type: "user", uuid: "local-id", rowSource: "local", promptId: "turn" };
+      const text = tool
+        ? "[Request interrupted by user for tool use]"
+        : "[Request interrupted by user]";
+      const marker = {
+        type: "user",
+        uuid: "marker",
+        promptId: "turn",
+        rowSource: "harness",
+        interruptedByCancel: true,
+        message: { content: [{ type: "text", text }] },
+      };
+      const entries: unknown[] = [prompt, { type: "attachment" }];
+      if (tool)
+        entries.push(
+          { type: "assistant", uuid: "tool", message: { stop_reason: "tool_use" } },
+          {
+            type: "user",
+            uuid: "result",
+            promptId: "turn",
+            message: { content: [{ type: "tool_result" }] },
+          },
+        );
+      const write = (last: unknown) =>
+        writeFileSync(file, [...entries, last].map((row) => JSON.stringify(row)).join("\n"));
+      write(marker);
+      await expect(readClaudeTail(file)).resolves.toEqual({
+        tail: "marker",
+        canceledUserMessageId: "local-id",
+      });
+      write({ ...marker, promptId: "another-turn" });
+      await expect(readClaudeTail(file)).resolves.toEqual({ tail: "marker" });
+      write({ ...prompt, message: marker.message });
+      await expect(readClaudeTail(file)).rejects.toThrow(/complete reply/);
+      write({ ...marker, message: { content: "unfinished" } });
+      await expect(readClaudeTail(file)).rejects.toThrow(/complete reply/);
+    },
+  );
+
   test("rejects a snapshot when only a child sidechain advances during replay", async () => {
     const file = transcriptPath();
     const children = path.join(path.dirname(file), SESSION_ID, "subagents");

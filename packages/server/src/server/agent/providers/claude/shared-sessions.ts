@@ -6,6 +6,7 @@ import pLimit from "p-limit";
 import { z } from "zod";
 import { execCommand } from "../../../../utils/spawn.js";
 import { createRealpathAwarePathMatcher } from "../../../../utils/path.js";
+import { isClaudeInterruptPlaceholderText } from "./interrupt-placeholder.js";
 import { claudeConfigDir, claudeTranscriptPath } from "./project-dir.js";
 
 const uuid = z.string().regex(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i);
@@ -53,7 +54,12 @@ const messageSchema = z.object({
   type: z.string(),
   uuid: z.string().optional(),
   isSidechain: z.boolean().optional(),
-  message: z.object({ stop_reason: z.string().nullish() }).optional(),
+  promptId: z.string().nullish(),
+  rowSource: z.string().nullish(),
+  interruptedByCancel: z.boolean().optional(),
+  message: z
+    .object({ stop_reason: z.string().nullish(), content: z.unknown().optional() })
+    .optional(),
 });
 
 function missing(error: unknown) {
@@ -199,6 +205,46 @@ export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktop
   return { lookup, scope, profile };
 }
 
+type TailRow = z.infer<typeof messageSchema>;
+
+function* transcriptTailRows(bytes: Buffer, truncated: boolean): Generator<TailRow, void> {
+  const rows = bytes.toString("utf8").split("\n");
+  for (let i = rows.length - 1; i >= (truncated ? 1 : 0); i--) {
+    const line = rows[i];
+    if (!line.trim()) continue;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const parsed = messageSchema.safeParse(raw);
+    if (!parsed.success) return;
+    const entry = parsed.data;
+    if (!entry.isSidechain && (entry.type === "user" || entry.type === "assistant")) yield entry;
+  }
+}
+
+function isCancellation(entry: TailRow) {
+  if (!entry.interruptedByCancel || entry.rowSource !== "harness") return false;
+  const content = entry.message?.content;
+  const text =
+    Array.isArray(content) && content.length === 1 && content[0]?.type === "text"
+      ? content[0].text
+      : content;
+  return isClaudeInterruptPlaceholderText(text);
+}
+
+// Claude writes the marker after the SDK reports cancellation. Tool results can
+// carry the same promptId, but only the local prompt has the UUID Paseo sent.
+function canceledPrompt(rows: Iterable<TailRow>, promptId: string | null | undefined) {
+  if (!promptId) return;
+  for (const row of rows) {
+    if (row.type === "user" && row.rowSource === "local")
+      return row.promptId === promptId ? row.uuid : undefined;
+  }
+}
+
 // Read a bounded tail. A partial final line, pending tool call or an ambiguous
 // tail must never be imported as a complete, immutable turn.
 export async function readClaudeTail(file: string) {
@@ -215,30 +261,18 @@ export async function readClaudeTail(file: string) {
       before.mtimeMs !== after.mtimeMs
     )
       throw new Error("Claude is still saving this session. Retry when it finishes.");
-    const rows = bytes.toString("utf8").split("\n");
-    for (let i = rows.length - 1; i >= (start ? 1 : 0); i--) {
-      const line = rows[i];
-      if (!line.trim()) continue;
-      let raw: unknown;
-      try {
-        raw = JSON.parse(line);
-      } catch {
-        break;
-      }
-      const parsed = messageSchema.safeParse(raw);
-      if (!parsed.success) break;
-      if (parsed.data.isSidechain) continue;
-      const entry = parsed.data;
-      if (entry.type === "user") break;
-      if (entry.type !== "assistant") continue;
+    const rows = transcriptTailRows(bytes, start > 0);
+    const entry = rows.next().value;
+    if (entry?.uuid) {
+      if (entry.type === "user" && isCancellation(entry))
+        return { tail: entry.uuid, canceledUserMessageId: canceledPrompt(rows, entry.promptId) };
       if (
-        entry.uuid &&
+        entry.type === "assistant" &&
         ["end_turn", "stop_sequence", "max_tokens", "refusal"].includes(
           entry.message?.stop_reason ?? "",
         )
       )
-        return entry.uuid;
-      break;
+        return { tail: entry.uuid };
     }
     throw new Error(
       "Claude has not saved a complete reply yet. Finish the turn in Claude and retry.",
@@ -281,7 +315,7 @@ export async function verifyClaudeSnapshot(input: {
   tail: string;
   childRevision: string;
 }) {
-  const [tail, childRevision] = await Promise.all([
+  const [{ tail }, childRevision] = await Promise.all([
     readClaudeTail(input.file),
     claudeChildRevision(input.file),
   ]);
@@ -391,14 +425,14 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
       }
       const directories = await resolveFolders(cwd, entry, env);
       const file = await claudeTranscriptPath({ cwd, sessionId, configDir: claudeConfigDir(env) });
-      const [tail, childRevision] = await Promise.all([
+      const [boundary, childRevision] = await Promise.all([
         readClaudeTail(file),
         claudeChildRevision(file),
       ]);
       assertClaudeAvailable(await run(["agents", "--json"], cwd), sessionId, cwd, ownPid);
       return {
         scope: catalog.scope,
-        tail,
+        ...boundary,
         file,
         childRevision,
         model: entry.model,
