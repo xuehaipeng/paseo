@@ -209,7 +209,22 @@ export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktop
         : undefined,
     };
   }
-  return { lookup, scope, profile };
+  function sessionIdsForDirectory(cwd: string) {
+    const matches = createRealpathAwarePathMatcher(cwd);
+    const directories = new Map<string, boolean>();
+    const ids = new Set<string>();
+    for (const [id, record] of records) {
+      // A workspace may have hundreds of sessions sharing a single symlinked path.
+      let same = directories.get(record.cwd);
+      if (same === undefined) {
+        same = matches(record.cwd);
+        directories.set(record.cwd, same);
+      }
+      if (same && lookup(id)) ids.add(id);
+    }
+    return ids;
+  }
+  return { lookup, scope, profile, sessionIdsForDirectory };
 }
 
 type TailRow = z.infer<typeof messageSchema>;

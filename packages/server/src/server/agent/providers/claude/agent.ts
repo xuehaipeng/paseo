@@ -2100,20 +2100,15 @@ export class ClaudeAgentClient implements AgentClient {
     const catalog = options?.sharedClaude
       ? await readDesktopSessions(this.buildProviderEnv())
       : null;
-    const sessionsRoot = options?.cwd
-      ? claudeProjectDirSync(options.cwd, { configDir })
-      : path.join(configDir, "projects");
-    const rootExists = await pathExists(sessionsRoot);
     signal.throwIfAborted();
-    if (!rootExists) return [];
     const limit = options?.limit ?? 20;
-    const scanLimit = Math.min(options?.scanLimit ?? limit * 3, 500);
-    const candidates = await collectRecentClaudeSessions(sessionsRoot, scanLimit, {
-      rootIsProjectDir: Boolean(options?.cwd),
-      include: catalog
-        ? (file) => Boolean(catalog.lookup(path.basename(file, ".jsonl")))
-        : undefined,
+    const candidates = await collectRecentClaudeSessions({
+      configDir,
+      cwd: options?.cwd,
+      catalog,
+      limit: Math.min(options?.scanLimit ?? limit * 3, 500),
       logger: this.logger,
+      signal,
     });
     const results = await this.scheduleImportDescriptors(candidates, signal);
     const failures = results.filter((result) => result.type === "unreadable");
@@ -7966,72 +7961,97 @@ function isExpectedClaudeImportFileError(error: unknown): boolean {
   );
 }
 
-async function pathExists(target: string): Promise<boolean> {
-  try {
-    await fsPromises.access(target);
-    return true;
-  } catch (error) {
-    if (!isMissingClaudeImportFile(error)) throw error;
-    return false;
-  }
-}
-
 interface ClaudeSessionDiscoveryOptions {
-  include?: (file: string) => boolean;
-  rootIsProjectDir: boolean;
+  configDir: string;
+  cwd?: string;
+  catalog: Awaited<ReturnType<typeof readDesktopSessions>> | null;
+  limit: number;
   logger: Logger;
+  signal: AbortSignal;
 }
 
-async function collectRecentClaudeSessions(
-  root: string,
-  limit: number,
-  options: ClaudeSessionDiscoveryOptions,
-): Promise<ClaudeSessionCandidate[]> {
+async function collectRecentClaudeSessions({
+  configDir,
+  cwd,
+  catalog,
+  limit,
+  logger,
+  signal,
+}: ClaudeSessionDiscoveryOptions): Promise<ClaudeSessionCandidate[]> {
   const permissionErrors: Error[] = [];
   function recordDiscoveryFailure(error: unknown, targetPath: string): void {
     if (isMissingClaudeImportFile(error)) return;
     if (!(error instanceof Error) || !isExpectedClaudeImportFileError(error)) throw error;
     permissionErrors.push(error);
-    options.logger.warn(
+    logger.warn(
       { err: error, path: targetPath },
       "Skipping Claude session discovery path with denied access",
     );
   }
-  let rootEntries: string[];
-  try {
-    rootEntries = await fsPromises.readdir(root);
-  } catch (error) {
-    if (!isMissingClaudeImportFile(error)) throw error;
-    return [];
+  async function readDirectory(dir: string): Promise<string[]> {
+    try {
+      return await fsPromises.readdir(dir);
+    } catch (error) {
+      if (!isMissingClaudeImportFile(error)) throw error;
+      return [];
+    }
   }
+
   const slot = pLimit(12);
-  const fileEntries = options.rootIsProjectDir
-    ? rootEntries.filter((file) => file.endsWith(".jsonl")).map((file) => path.join(root, file))
-    : (
-        await Promise.all(
-          rootEntries.map((dirName) =>
-            slot(async () => {
-              const projectPath = path.join(root, dirName);
-              try {
-                const stats = await fsPromises.stat(projectPath);
-                if (!stats.isDirectory()) return [] as string[];
-                const files = await fsPromises.readdir(projectPath);
-                return files
-                  .filter((file) => file.endsWith(".jsonl"))
-                  .map((file) => path.join(projectPath, file));
-              } catch (error) {
-                recordDiscoveryFailure(error, projectPath);
-                return [] as string[];
-              }
-            }),
-          ),
-        )
-      ).flat();
+  const root = path.join(configDir, "projects");
+  const projectDir = cwd ? claudeProjectDirSync(cwd, { configDir }) : undefined;
+  const desktopIds = cwd ? catalog?.sessionIdsForDirectory(cwd) : undefined;
+  const fileEntries: string[] = [];
+  const missing = new Set(desktopIds);
+  if (projectDir) {
+    for (const file of await readDirectory(projectDir)) {
+      if (!file.endsWith(".jsonl")) continue;
+      missing.delete(path.basename(file, ".jsonl"));
+      fileEntries.push(path.join(projectDir, file));
+    }
+  }
+
+  // Claude keeps appending to the original transcript after a move. Search other
+  // projects once for missing Desktop IDs, even if the new directory has no store.
+  if (!projectDir || missing.size) {
+    const directories = await readDirectory(root);
+    const projects = await Promise.all(
+      directories.map((dirName) =>
+        slot(async () => {
+          signal.throwIfAborted();
+          const projectPath = path.join(root, dirName);
+          if (projectPath === projectDir) return [];
+          try {
+            const files = await fsPromises.readdir(projectPath);
+            return files
+              .filter(
+                (file) =>
+                  file.endsWith(".jsonl") &&
+                  (!projectDir || missing.has(path.basename(file, ".jsonl"))),
+              )
+              .map((file) => path.join(projectPath, file));
+          } catch (error) {
+            recordDiscoveryFailure(error, projectPath);
+            return [];
+          }
+        }),
+      ),
+    );
+    for (const files of projects) {
+      for (const file of files) fileEntries.push(file);
+    }
+  }
   const statResults = await Promise.all(
     fileEntries
-      .filter((file) => !options.include || options.include(file))
+      .filter((file) => {
+        if (!catalog) return true;
+        const id = path.basename(file, ".jsonl");
+        const entry = catalog.lookup(id);
+        return !!entry && (!entry.record || !desktopIds || desktopIds.has(id));
+      })
       .map((fullPath) =>
         slot(async () => {
+          signal.throwIfAborted();
           try {
             const fileStats = await fsPromises.stat(fullPath);
             if (!fileStats.isFile()) return null;
@@ -8056,17 +8076,27 @@ async function collectRecentClaudeSessions(
       `Cannot discover Claude sessions: access was denied to ${permissionErrors.length} paths and no transcripts could be discovered. ${permissionErrors[0]!.message}`,
     );
   }
-  const sorted = candidates.sort((a, b) => b.mtime.getTime() - a.mtime.getTime());
-  if (!options.include) return sorted.slice(0, limit);
-  const seen = new Set<string>();
-  return sorted
-    .filter((candidate) => {
-      const id = path.basename(candidate.path);
-      if (seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    })
-    .slice(0, limit);
+  const unique = new Map<string, ClaudeSessionCandidate>();
+  if (catalog) {
+    for (const candidate of candidates) {
+      const id = path.basename(candidate.path, ".jsonl");
+      const previous = unique.get(id);
+      if (previous) {
+        // Match claudeTranscriptPath for Desktop: the active project wins, then
+        // the first store in directory order. A backup may have a newer mtime.
+        const record = catalog.lookup(id)?.record;
+        if (
+          record
+            ? path.dirname(candidate.path) !== claudeProjectDirSync(record.cwd, { configDir })
+            : candidate.mtime <= previous.mtime
+        )
+          continue;
+      }
+      unique.set(id, candidate);
+    }
+  }
+  const results = catalog ? [...unique.values()] : candidates;
+  return results.sort((a, b) => b.mtime.getTime() - a.mtime.getTime()).slice(0, limit);
 }
 
 const CLAUDE_SESSION_UUID_PATTERN =
@@ -8080,6 +8110,7 @@ function resolveClaudeSessionIdFromFilePath(filePath: string): string | null {
 interface ClaudeSessionDescriptorAccumulator {
   sessionId: string | null;
   hasFileSessionId: boolean;
+  ownCwd?: string;
   cwd: string | null;
   customTitle: string | null;
   aiTitle: string | null;
@@ -8099,8 +8130,25 @@ function shouldParseClaudeSessionDescriptorLine(
   return (
     CLAUDE_IMPORT_DESCRIPTOR_RECORD_PATTERN.test(line) ||
     (!acc.hasFileSessionId && CLAUDE_SESSION_ID_KEY_PATTERN.test(line)) ||
-    (!acc.cwd && CLAUDE_CWD_KEY_PATTERN.test(line))
+    ((!acc.cwd || (acc.hasFileSessionId && !acc.ownCwd)) && CLAUDE_CWD_KEY_PATTERN.test(line))
   );
+}
+
+function recordClaudeSessionLocation(
+  entry: Record<string, unknown>,
+  acc: ClaudeSessionDescriptorAccumulator,
+): void {
+  // Claude Code identifies transcripts by `<sessionId>.jsonl`. Forked transcripts start with
+  // copied parent lines carrying the parent's `sessionId`, so a UUID filename stem is
+  // authoritative; non-UUID filenames fall back to the latest non-empty entry `sessionId`.
+  if (!acc.hasFileSessionId && typeof entry.sessionId === "string" && entry.sessionId.trim()) {
+    acc.sessionId = entry.sessionId;
+  }
+  if (typeof entry.cwd === "string" && entry.cwd) {
+    acc.cwd ??= entry.cwd;
+    // Copied parent rows can predate a move into a different worktree.
+    if (acc.hasFileSessionId && entry.sessionId === acc.sessionId) acc.ownCwd ??= entry.cwd;
+  }
 }
 
 function applyClaudeSessionEntryToAccumulator(
@@ -8117,15 +8165,7 @@ function applyClaudeSessionEntryToAccumulator(
   if (entry.type === "user" && isSyntheticUserEntry(entry)) {
     return;
   }
-  // Claude Code identifies transcripts by `<sessionId>.jsonl`. Forked transcripts start with
-  // copied parent lines carrying the parent's `sessionId`, so a UUID filename stem is
-  // authoritative; non-UUID filenames fall back to the latest non-empty entry `sessionId`.
-  if (!acc.hasFileSessionId && typeof entry.sessionId === "string" && entry.sessionId.trim()) {
-    acc.sessionId = entry.sessionId;
-  }
-  if (!acc.cwd && typeof entry.cwd === "string") {
-    acc.cwd = entry.cwd;
-  }
+  recordClaudeSessionLocation(entry, acc);
   if (entry.type === "custom-title" && typeof entry.customTitle === "string") {
     acc.customTitle = normalizeClaudeSessionTitle(entry.customTitle);
     return;
@@ -8196,7 +8236,8 @@ async function parseClaudeSessionDescriptor(
     stream.destroy();
   }
 
-  const { sessionId, cwd } = acc;
+  const sessionId = acc.sessionId;
+  const cwd = acc.ownCwd ?? acc.cwd;
 
   if (!sessionId || !cwd) {
     return null;
