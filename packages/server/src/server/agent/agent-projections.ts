@@ -558,6 +558,7 @@ function projectPersistenceHandleForWire(
     return projected;
   }
   delete projected.metadata.claudeSessionScope;
+  delete projected.metadata.claudeEnvironmentRevision;
   delete projected.metadata.claudeReleased;
   delete projected.metadata.claudeRewind;
   delete projected.metadata.mcpServers;

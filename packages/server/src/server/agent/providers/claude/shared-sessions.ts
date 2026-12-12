@@ -13,16 +13,25 @@ import { claudeConfigDir, claudeTranscriptPath } from "./project-dir.js";
 
 const uuid = z.string().regex(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i);
 const folder = z.object({ path: z.string() });
+const directoryUpdate = z.object({
+  type: z.enum(["addDirectories", "removeDirectories"]),
+  destination: z.literal("session"),
+  directories: z.array(z.string()),
+});
 const recordSchema = z.object({
   sessionId: z.string(),
   cliSessionId: uuid.nullish(),
   cwd: z.string(),
   isArchived: z.boolean().optional(),
   worktreePath: z.string().nullish(),
+  originCwd: z.string().nullish(),
   startedFromEnvironmentId: z.string().nullish(),
   forkedFromSessionId: z.string().nullish(),
   requestedAdditionalFolders: z.array(folder).optional(),
   startAddedFolders: z.array(folder).optional(),
+  startListedFolders: z.array(z.string()).optional(),
+  sessionPermissionUpdates: z.array(z.unknown()).optional(),
+  permissionMode: z.string().nullish(),
   model: z.string().nullish(),
   effort: z.enum(["low", "medium", "high", "xhigh", "max"]).nullish(),
 });
@@ -32,11 +41,15 @@ const presetSchema = z.object({
   name: z.string(),
   target: z.object({
     kind: z.string(),
+    cwd: z.string().optional(),
     additionalFolders: z.array(z.union([folder, z.string()])).optional(),
   }),
   settings: z
     .object({
       modelId: z.string().optional(),
+      permissions: z.unknown().optional(),
+      allowedTools: z.unknown().optional(),
+      disallowedTools: z.unknown().optional(),
       effort: recordSchema.shape.effort,
       env: z.record(z.string(), z.string()).optional(),
       environmentVariables: z.record(z.string(), z.string()).optional(),
@@ -124,10 +137,14 @@ function sessionPreferences(
   record: DesktopRecord | undefined,
   preset: z.infer<typeof presetSchema> | undefined,
 ) {
+  if (!record) return;
+  const model = record.model ?? preset?.settings?.modelId;
+  const effort = record.effort ?? preset?.settings?.effort;
   return {
-    environmentName: preset?.name,
-    model: record?.model ?? preset?.settings?.modelId,
-    effort: record?.effort ?? preset?.settings?.effort,
+    // Keep plan mode, but never import an automatic tool approval from Desktop.
+    modeId: record.permissionMode === "plan" ? "plan" : "default",
+    ...(model ? { model } : {}),
+    ...(effort ? { thinkingOptionId: effort } : {}),
   };
 }
 
@@ -181,7 +198,9 @@ export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktop
   }
   const presets = new Map<string, z.infer<typeof presetSchema>>();
   if (account && records.size) {
-    const data = await jsonFile(path.join(root, "ccd-session-presets.json"));
+    // Desktop may replace the snapshot while it is being read. An unavailable
+    // preset leaves its local history readable and cannot authorize a new turn.
+    const data = await jsonFile(path.join(root, "ccd-session-presets.json")).catch(() => undefined);
     const parsed = z
       .object({ byAccount: z.record(z.string(), z.object({ presets: z.array(z.unknown()) })) })
       .safeParse(data);
@@ -197,13 +216,14 @@ export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktop
     if (record?.isArchived || (!record && forbidden.has(id))) return null;
     const presetId = record?.startedFromEnvironmentId;
     const preset = presetId ? presets.get(presetId) : undefined;
-    if (presetId && preset?.target.kind !== "local") return null;
+    if (preset && preset.target.kind !== "local") return null;
     if (record?.worktreePath && !createRealpathAwarePathMatcher(record.cwd)(record.worktreePath))
       return null;
     return {
       record,
       preset,
-      ...sessionPreferences(record, preset),
+      environmentName: preset?.name,
+      preferences: sessionPreferences(record, preset),
       forkedFrom: record?.forkedFromSessionId
         ? desktopIds.get(record.forkedFromSessionId)
         : undefined,
@@ -445,35 +465,94 @@ interface InspectOptions {
   cwd: string;
   scope?: string;
   ownPid?: number;
+  allowReadOnly?: boolean;
   fresh?: boolean;
   environmentId?: string;
 }
 type LocalSession = NonNullable<
   ReturnType<Awaited<ReturnType<typeof readDesktopSessions>>["lookup"]>
 >;
-async function resolveFolders(
-  cwd: string,
-  { record, preset }: LocalSession,
-  env: NodeJS.ProcessEnv,
-) {
+const readOnly = (reason: string) =>
+  "Read-only history. " + reason + " Restore it on the host and choose Continue in Paseo.";
+
+function initialDirectories({ record, preset }: LocalSession) {
+  // A later preset edit cannot expand the folders recorded at launch.
+  const initial =
+    record?.requestedAdditionalFolders ??
+    record?.startListedFolders ??
+    record?.startAddedFolders ??
+    preset?.target.additionalFolders ??
+    [];
   const directories = new Set<string>();
-  // Editing a preset later must not expand access for an existing session.
-  const knownFolders = record?.requestedAdditionalFolders ?? record?.startAddedFolders;
-  for (const additional of [
-    ...(knownFolders ?? preset?.target.additionalFolders ?? []),
-    ...(record?.startAddedFolders ?? []),
-  ]) {
-    directories.add(typeof additional === "string" ? additional : additional.path);
+  for (const item of [...initial, ...(record?.startAddedFolders ?? [])]) {
+    directories.add(typeof item === "string" ? item : item.path);
   }
-  for (const directory of [cwd, ...directories]) {
-    if (!path.isAbsolute(directory) || !(await stat(directory).catch(() => null))?.isDirectory())
-      throw new Error("A Claude environment folder is unavailable.");
-  }
-  const vars = { ...preset?.settings?.env, ...preset?.settings?.environmentVariables };
-  if (Object.entries(vars).some(([name, value]) => env[name] !== value))
-    throw new Error("The host environment does not match this Claude Desktop preset.");
   return directories;
 }
+
+function sessionDirectories(entry: LocalSession) {
+  const settings = entry.preset?.settings;
+  if (settings?.permissions || settings?.allowedTools || settings?.disallowedTools) return null;
+  const directories = initialDirectories(entry);
+  for (const change of entry.record?.sessionPermissionUpdates ?? []) {
+    const update = directoryUpdate.safeParse(change);
+    if (!update.success) return null;
+    for (const dir of update.data.directories) {
+      if (update.data.type === "addDirectories") {
+        directories.add(dir);
+        continue;
+      }
+      const matches = createRealpathAwarePathMatcher(dir);
+      for (const added of directories) if (matches(added)) directories.delete(added);
+    }
+  }
+  return directories;
+}
+
+async function isDirectory(dir: string) {
+  return path.isAbsolute(dir) && (await stat(dir).catch(() => null))?.isDirectory();
+}
+
+async function resolveEnvironment(cwd: string, entry: LocalSession, env: NodeJS.ProcessEnv) {
+  const { record, preset } = entry;
+  if (record?.startedFromEnvironmentId && !preset)
+    return { problem: readOnly("The saved Claude Desktop environment is unavailable.") };
+  if (
+    preset?.target.cwd &&
+    !createRealpathAwarePathMatcher(record?.originCwd ?? cwd)(preset.target.cwd)
+  )
+    return { problem: readOnly("The saved Claude Desktop environment uses a different project.") };
+  const directories = sessionDirectories(entry);
+  if (!directories)
+    return { problem: readOnly("This Claude Desktop tool policy cannot be applied here.") };
+  for (const directory of [cwd, ...directories]) {
+    if (!(await isDirectory(directory)))
+      return { problem: readOnly("A Claude environment folder is unavailable.") };
+  }
+  for (const vars of [preset?.settings?.env, preset?.settings?.environmentVariables]) {
+    if (vars && Object.entries(vars).some(([name, value]) => env[name] !== value))
+      return { problem: readOnly("A host variable differs from the saved Claude environment.") };
+  }
+  return { directories: [...directories] };
+}
+interface ClaudeSnapshot {
+  tail?: string;
+  childRevision?: string;
+  environmentRevision?: string;
+}
+
+export function matchesClaudeSnapshot(
+  runtime: ClaudeSnapshot | undefined,
+  snapshot: ClaudeSnapshot,
+) {
+  return (
+    runtime !== undefined &&
+    runtime.tail === snapshot.tail &&
+    runtime.childRevision === snapshot.childRevision &&
+    runtime.environmentRevision === snapshot.environmentRevision
+  );
+}
+
 export function claudeSessionSharing(env: Record<string, string>, binary: () => Promise<string>) {
   async function run(args: string[], cwd: string): Promise<unknown> {
     const command = await binary();
@@ -494,6 +573,28 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
       );
     }
   }
+  async function checkDesktopAccount(
+    profile: z.infer<typeof profileSchema>["oauthAccount"],
+    probeDir: string,
+  ) {
+    const auth = z
+      .object({
+        loggedIn: z.boolean(),
+        orgId: z.string().optional(),
+        email: z.string().optional(),
+      })
+      .parse(await run(["auth", "status", "--json"], probeDir));
+    if (
+      !auth.loggedIn ||
+      !profile?.emailAddress ||
+      auth.orgId !== profile.organizationUuid ||
+      auth.email !== profile.emailAddress
+    )
+      throw new Error(
+        "Claude Desktop and the host CLI must use the same account and organization.",
+      );
+  }
+
   return {
     // Claude assigns the UUID on the first query. Pin the store and account
     // before launch without scanning Desktop records or spawning the CLI.
@@ -506,7 +607,15 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
         additionalDirectories: [],
       };
     },
-    async inspect({ sessionId, cwd, scope, ownPid, fresh, environmentId }: InspectOptions) {
+    async inspect({
+      sessionId,
+      cwd,
+      scope,
+      ownPid,
+      fresh,
+      environmentId,
+      allowReadOnly,
+    }: InspectOptions) {
       const catalog = await readDesktopSessions(env);
       const native = catalog.lookup(sessionId);
       // A local SDK fork has no Desktop record yet. Keep validating its
@@ -520,32 +629,18 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
       const { record } = entry;
       if (record && !createRealpathAwarePathMatcher(cwd)(record.cwd))
         throw new Error("Claude's working directory changed. Reopen the original worktree.");
-      if (record) {
-        const auth = z
-          .object({
-            loggedIn: z.boolean(),
-            orgId: z.string().optional(),
-            email: z.string().optional(),
-          })
-          .parse(await run(["auth", "status", "--json"], cwd));
-        const profile = catalog.profile;
-        if (
-          !auth.loggedIn ||
-          !profile?.emailAddress ||
-          auth.orgId !== profile.organizationUuid ||
-          auth.email !== profile.emailAddress
-        )
-          throw new Error(
-            "Claude Desktop and the host CLI must use the same account and organization.",
-          );
-      }
-      const directories = await resolveFolders(cwd, entry, env);
+      const environment = await resolveEnvironment(cwd, entry, env);
+      if (environment.problem && !allowReadOnly) throw new Error(environment.problem);
+      // A missing worktree cannot be used as the working directory for read-only
+      // account and process probes. Never launch a conversation in the fallback.
+      const probeDir = environment.problem ? claudeConfigDir(env) : cwd;
+      if (record) await checkDesktopAccount(catalog.profile, probeDir);
       const file = await claudeTranscriptPath({ cwd, sessionId, configDir: claudeConfigDir(env) });
       const [boundary, childRevision] = await Promise.all([
         inspectTail(file, fresh),
         claudeChildRevision(file),
       ]);
-      assertClaudeAvailable(await run(["agents", "--json"], cwd), sessionId, cwd, ownPid);
+      assertClaudeAvailable(await run(["agents", "--json"], probeDir), sessionId, cwd, ownPid);
       await assertDesktopAvailable(env, sessionId, ownPid);
       return {
         scope: catalog.scope,
@@ -553,9 +648,20 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
         ...boundary,
         file,
         childRevision,
-        model: entry.model,
-        effort: entry.effort,
-        additionalDirectories: [...directories],
+        preferences: entry.preferences,
+        environmentRevision: record
+          ? createHash("sha256")
+              .update(
+                JSON.stringify([
+                  record.startedFromEnvironmentId,
+                  entry.preferences,
+                  environment.directories,
+                ]),
+              )
+              .digest("hex")
+          : undefined,
+        additionalDirectories: environment.directories ?? [],
+        readOnlyReason: environment.problem,
       };
     },
     async openDesktop(sessionId: string, cwd: string) {

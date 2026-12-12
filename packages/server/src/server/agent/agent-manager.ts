@@ -9,7 +9,7 @@ import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
 import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
 import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
-import { sharedClaudeRewind } from "./providers/claude/shared-sessions.js";
+import { sharedClaudeRewind, matchesClaudeSnapshot } from "./providers/claude/shared-sessions.js";
 import { TimelineProjection } from "./timeline-projection.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
@@ -372,6 +372,10 @@ async function resolveResumePurpose(
   if (!record) return requested ?? "interactive";
   if (record.archivedAt) return "history";
   if (requested !== "history") return "interactive";
+  return resolveHistoryPurpose(cwd);
+}
+
+async function resolveHistoryPurpose(cwd: string): Promise<AgentResumePurpose> {
   try {
     await stat(cwd);
     return "interactive";
@@ -2586,6 +2590,7 @@ export class AgentManager {
         metadata: {
           ...handle.metadata,
           claudeSessionScope: record.persistence.metadata.claudeSessionScope,
+          claudeEnvironmentRevision: record.persistence.metadata.claudeEnvironmentRevision,
           claudeRewind: record.persistence.metadata.claudeRewind,
         },
       };
@@ -2752,7 +2757,12 @@ export class AgentManager {
     )
       throw new Error("The Claude conversation is unavailable.");
     const { cwd, persistence } = record;
-    const { claudeSessionScope: scope, claudeReleased, claudeRewind } = persistence.metadata ?? {};
+    const {
+      claudeSessionScope: scope,
+      claudeReleased,
+      claudeRewind,
+      claudeEnvironmentRevision,
+    } = persistence.metadata ?? {};
     const released = claudeReleased === true;
     const live = this.agents.get(agentId);
     const occupied = live && !this.runtimeHasNoPendingWork(live);
@@ -2764,6 +2774,7 @@ export class AgentManager {
       cwd,
       scope,
       claudeRewind: sharedClaudeRewind(sessionId, claudeRewind),
+      environmentRevision: claudeEnvironmentRevision,
       runtime,
       released,
       skip: undefined,
@@ -2803,7 +2814,7 @@ export class AgentManager {
         cwd,
         scope,
         fresh,
-        environmentId,
+        environmentId: environmentId ?? (transfer.environmentRevision ? sessionId : undefined),
         ownPid: runtime?.pid,
       });
       const outgoing = target === "terminal" || target === "desktop";
@@ -2814,12 +2825,7 @@ export class AgentManager {
           );
         return false;
       }
-      if (
-        target === "sync" &&
-        runtime?.tail === current.tail &&
-        runtime.childRevision === current.childRevision
-      )
-        return false;
+      if (target === "sync" && matchesClaudeSnapshot(runtime, current)) return false;
       // A queued message may have arrived during a durable release. Only an
       // explicit return can reclaim that dormant session and unblock delivery.
       const reclaim = target === "paseo" && transfer.released && !this.agents.has(agentId);
@@ -2854,7 +2860,17 @@ export class AgentManager {
             await session.close();
           }
         }
-        await registry.setClaudeOwnership(agentId, sessionId, current.scope, outgoing);
+        const restoreDesktop =
+          target === "paseo" ||
+          (target === "sync" && transfer.environmentRevision !== current.environmentRevision);
+        await registry.setClaudeOwnership(
+          agentId,
+          sessionId,
+          current.scope,
+          outgoing,
+          current.environmentRevision,
+          restoreDesktop ? current.preferences : undefined,
+        );
       });
       if (target === "desktop") await sharing.openDesktop(sessionId, cwd);
       return outgoing;
@@ -2896,13 +2912,17 @@ export class AgentManager {
       throw new Error(`Provider '${input.provider}' does not support importing sessions`);
     }
 
+    const purpose =
+      input.sharedClaude && input.provider === "claude"
+        ? await resolveHistoryPurpose(input.cwd)
+        : "interactive";
     const { storedConfig, launchConfig, paseoToolPolicy } = await this.prepareSessionConfig(
       {
         provider: input.provider,
         cwd: input.cwd,
       },
       resolvedAgentId,
-      { resolveDefaultModel: false },
+      { resolveDefaultModel: false, purpose },
     );
     this.paseoToolPolicies.set(resolvedAgentId, paseoToolPolicy);
     const launchContext = await this.buildLaunchContext(
@@ -2913,7 +2933,7 @@ export class AgentManager {
       undefined,
       {
         reason: "import",
-        purpose: "interactive",
+        purpose,
         workspaceId: input.workspaceId,
         labels: input.labels ?? {},
         providerOptions: storedConfig.providerOptions,
@@ -2930,6 +2950,7 @@ export class AgentManager {
       },
       { config: providerLaunchConfig, storedConfig, launchContext },
     );
+    if (purpose === "history") this.historySessions.add(imported.session);
     await this.requireExternalMcpSupport(imported.session, providerLaunchConfig, launchContext);
     let handedToRegistration = false;
     try {
@@ -2939,7 +2960,7 @@ export class AgentManager {
           ...imported.config,
           model: runtimeInfo.model ?? imported.config.model,
         }),
-        { resolveDefaultModel: false },
+        { resolveDefaultModel: false, purpose },
       );
       const importedEntries = projectImportedTimelineEntries(input.provider, imported.timeline);
       const initialTitle = resolveImportedAgentTitle(importedConfig, importedEntries);

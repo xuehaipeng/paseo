@@ -348,6 +348,135 @@ describe("ClaudeAgentSession persisted history load", () => {
     },
   );
 
+  test.skipIf(process.platform === "win32")(
+    "restores Desktop session folders, model and effort without escalating tool permissions",
+    async () => {
+      vi.stubEnv("HOME", tempRoot);
+      vi.stubEnv("XDG_CONFIG_HOME", tempRoot);
+      const desktop = path.join(
+        tempRoot,
+        ...(process.platform === "darwin" ? ["Library", "Application Support"] : []),
+        "Claude",
+      );
+      const recordDir = path.join(desktop, "claude-code-sessions", "active", "org");
+      const project = claudeProjectDirSync(cwd, { configDir });
+      const extra = path.join(tempRoot, "extra");
+      const added = path.join(tempRoot, "added");
+      for (const dir of [recordDir, project, extra, added]) mkdirSync(dir, { recursive: true });
+      const sessionId = "99999999-1111-4111-8111-111111111111";
+      const file = path.join(project, sessionId + ".jsonl");
+      writeFileSync(
+        file,
+        [
+          { type: "user", uuid: "q", cwd, sessionId, message: { role: "user", content: "hello" } },
+          {
+            type: "assistant",
+            uuid: "a",
+            parentUuid: "q",
+            cwd,
+            sessionId,
+            message: { role: "assistant", content: "answer", stop_reason: "end_turn" },
+          },
+        ]
+          .map((row) => JSON.stringify(row) + "\n")
+          .join(""),
+      );
+      writeFileSync(
+        path.join(configDir, ".claude.json"),
+        JSON.stringify({
+          oauthAccount: {
+            accountUuid: "active",
+            organizationUuid: "org",
+            emailAddress: "local@example.invalid",
+          },
+        }),
+      );
+      const cli = path.join(tempRoot, "claude");
+      writeFileSync(
+        cli,
+        '#!/bin/sh\nif [ "$1" = auth ]; then echo \'{"loggedIn":true,"orgId":"org","email":"local@example.invalid"}\'; else echo \'[]\'; fi\n',
+        { mode: 0o755 },
+      );
+      const preset = {
+        id: "desk",
+        name: "Design",
+        target: { kind: "local", cwd: tempRoot, additionalFolders: [tempRoot] },
+        settings: { modelId: "claude-sonnet-4-6", effort: "high" },
+      };
+      writeFileSync(
+        path.join(desktop, "ccd-session-presets.json"),
+        JSON.stringify({ byAccount: { active: { presets: [preset] } } }),
+      );
+      const record = {
+        sessionId: "local_test",
+        cwd,
+        originCwd: tempRoot,
+        worktreePath: cwd,
+        cliSessionId: sessionId,
+        startedFromEnvironmentId: "desk",
+        requestedAdditionalFolders: [{ path: extra }],
+        permissionMode: "bypassPermissions",
+        model: "claude-opus-4-6",
+        sessionPermissionUpdates: [
+          { type: "addDirectories", destination: "session", directories: [extra, added] },
+        ],
+      };
+      const save = (row: unknown) =>
+        writeFileSync(path.join(recordDir, "local_test.json"), JSON.stringify(row));
+      save(record);
+      const queryFactory = vi.fn(replyFactory("done", "next", sessionId));
+      const provider = new ClaudeAgentClient({
+        logger: pino({ level: "silent" }),
+        resolveBinary: async () => cli,
+        resolveVersion: async () => "2.1.346",
+        queryFactory,
+      });
+      const config = { provider: "claude" as const, cwd, modeId: "auto" };
+      const openConversation = () =>
+        provider.importSession(
+          { providerHandleId: sessionId, cwd, sharedClaude: true },
+          { config, storedConfig: config },
+        );
+      const { session } = await openConversation();
+      try {
+        await collectSessionTurnEvents(session, "next");
+        expect(queryFactory.mock.calls[0]?.[0].options).toMatchObject({
+          cwd,
+          resume: sessionId,
+          additionalDirectories: [extra, added],
+          permissionMode: "default",
+          model: "claude-opus-4-6",
+          effort: "high",
+        });
+        save({ ...record, model: "claude-sonnet-4-6" });
+        await expect(session.startTurn("stale")).rejects.toThrow(/Continue in Paseo/);
+        const restarted = await provider.resumeSession(session.describePersistence()!, config);
+        try {
+          await expect(restarted.listCommands?.()).rejects.toThrow(/Continue in Paseo/);
+        } finally {
+          await restarted.close();
+        }
+      } finally {
+        await session.close();
+      }
+      save({
+        ...record,
+        sessionPermissionUpdates: [
+          { type: "addRules", behavior: "deny", destination: "session", rules: [] },
+        ],
+      });
+      const blocked = await openConversation();
+      try {
+        expect(blocked.timeline.length).toBeGreaterThan(0);
+        await expect(blocked.session.listCommands?.()).rejects.toThrow(/read.only.*tool/i);
+        await expect(blocked.session.startTurn("blocked")).rejects.toThrow(/read.only.*tool/i);
+        expect(queryFactory).toHaveBeenCalledTimes(1);
+      } finally {
+        await blocked.session.close();
+      }
+    },
+  );
+
   test("blocks idle writers and incomplete tool calls while excluding Paseo's own process", async () => {
     const openSession = { sessionId: SESSION_ID, cwd, pid: 45, status: "idle" };
     expect(() => assertClaudeAvailable([openSession], SESSION_ID, cwd, 46)).toThrow(

@@ -198,6 +198,9 @@ function preserveClaudeOwnership(
       metadata: {
         ...record.persistence.metadata,
         claudeSessionScope: existing.persistence.metadata.claudeSessionScope,
+        claudeEnvironmentRevision:
+          existing.persistence.metadata.claudeEnvironmentRevision ??
+          record.persistence.metadata?.claudeEnvironmentRevision,
         claudeReleased: existing.persistence.metadata.claudeReleased === true,
       },
     };
@@ -414,7 +417,14 @@ export class AgentStorage {
     await this.queueRecordWrite(record);
   }
 
-  async setClaudeOwnership(agentId: string, sessionId: string, scope: string, released: boolean) {
+  async setClaudeOwnership(
+    agentId: string,
+    sessionId: string,
+    scope: string,
+    released: boolean,
+    environmentRevision?: string,
+    preferences?: Pick<AgentSessionConfig, "model" | "thinkingOptionId" | "modeId">,
+  ) {
     await this.load();
     return this.queueRecordMutation(agentId, (record) => {
       if (
@@ -429,11 +439,17 @@ export class AgentStorage {
       return {
         ...record,
         resumeOnStartup: false,
+        ...(preferences && {
+          config: { ...record.config, ...preferences },
+          lastModeId: preferences.modeId ?? record.lastModeId,
+          runtimeInfo: record.runtimeInfo && { ...record.runtimeInfo, ...preferences },
+        }),
         persistence: {
           ...record.persistence,
           metadata: {
             ...record.persistence.metadata,
             claudeSessionScope: scope,
+            claudeEnvironmentRevision: environmentRevision,
             claudeReleased: released,
           },
         },

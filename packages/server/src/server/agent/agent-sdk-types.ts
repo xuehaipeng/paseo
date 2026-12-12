@@ -860,7 +860,12 @@ export interface ProviderUsageEnvironment {
 }
 
 export interface AgentSession {
-  claudeRuntime?(): { pid?: number; tail?: string; childRevision?: string };
+  claudeRuntime?(): {
+    pid?: number;
+    tail?: string;
+    childRevision?: string;
+    environmentRevision?: string;
+  };
   /** Persist the session's current handle immediately after an interactive resume. */
   readonly persistenceUpdatedOnResume?: boolean;
   usageSession?(): AgentUsageSession | null;

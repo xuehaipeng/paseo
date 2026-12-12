@@ -532,9 +532,26 @@ type SharedClaudeRuntime = Pick<
 > & {
   environmentId?: string;
   file?: string;
+  readOnlyReason?: string;
+  environmentRevision?: string;
   sharing: ClaudeSessionSharing;
   promptIds?: Map<string, string>;
 };
+
+function bindClaudeEnvironment(handle: AgentPersistenceHandle, shared?: SharedClaudeRuntime) {
+  const previous = handle.metadata?.claudeEnvironmentRevision;
+  if (shared && typeof previous === "string" && previous !== shared.environmentRevision) {
+    // A cold resume must not silently apply new folders to the old session config.
+    shared.readOnlyReason ??=
+      "Read-only history. Claude Desktop changed the environment. Choose Continue in Paseo to refresh.";
+    shared.environmentRevision = previous;
+  }
+  if (!shared?.environmentRevision) return handle;
+  return {
+    ...handle,
+    metadata: { ...handle.metadata, claudeEnvironmentRevision: shared.environmentRevision },
+  };
+}
 
 interface SharedRewindSource {
   sessionId: string;
@@ -1928,6 +1945,7 @@ export class ClaudeAgentClient implements AgentClient {
               sessionId: handle.sessionId,
               cwd: merged.cwd,
               scope,
+              allowReadOnly: true,
               fresh: rewind?.fresh,
               environmentId: rewind?.environmentId,
             })),
@@ -1937,7 +1955,7 @@ export class ClaudeAgentClient implements AgentClient {
     const session = new ClaudeAgentSession(claudeConfig, {
       defaults: this.defaults,
       runtimeSettings: this.runtimeSettings,
-      handle,
+      handle: bindClaudeEnvironment(handle, shared),
       shared,
       agentId: launchContext?.agentId,
       launchEnv: launchContext?.env,
@@ -2086,7 +2104,7 @@ export class ClaudeAgentClient implements AgentClient {
       !createRealpathAwarePathMatcher(cwd)(entry.record?.cwd ?? descriptor.cwd)
     )
       throw new Error("The selected session does not belong to this Claude project.");
-    return { scope: catalog.scope, model: entry.model, effort: entry.effort };
+    return { scope: catalog.scope, preferences: entry.preferences };
   }
 
   async listImportableSessions(
@@ -2194,8 +2212,7 @@ export class ClaudeAgentClient implements AgentClient {
       resumeSession: this.resumeSession.bind(this),
       config: {
         ...(renamedTitle ? { title: renamedTitle } : {}),
-        ...(binding?.model ? { model: binding.model } : {}),
-        ...(binding?.effort ? { thinkingOptionId: binding.effort } : {}),
+        ...binding?.preferences,
       },
       ...(binding
         ? {
@@ -2712,8 +2729,10 @@ class ClaudeAgentSession implements AgentSession {
   claudeRuntime() {
     return {
       pid: this.childProcess?.pid,
-      tail: this.shared?.tail,
+      // A restored preset still needs a fresh runtime even when the transcript is unchanged.
+      tail: this.shared?.readOnlyReason ? undefined : this.shared?.tail,
       childRevision: this.shared?.childRevision,
+      environmentRevision: this.shared?.environmentRevision,
     };
   }
   readonly provider = "claude" as const;
@@ -2985,6 +3004,7 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   private async checkSharedSession() {
+    if (this.shared?.readOnlyReason) throw new Error(this.shared.readOnlyReason);
     if (this.shared && this.claudeSessionId) {
       const current = await this.shared.sharing.inspect({
         sessionId: this.claudeSessionId,
@@ -3003,8 +3023,7 @@ class ClaudeAgentSession implements AgentSession {
         this.closed ||
         (!ownCancellation && current.tail !== this.shared.tail) ||
         (this.shared.file !== undefined && current.file !== this.shared.file) ||
-        JSON.stringify(current.additionalDirectories) !==
-          JSON.stringify(this.shared.additionalDirectories)
+        current.environmentRevision !== this.shared.environmentRevision
       )
         throw new Error(
           "Claude history or environment changed. Continue in Paseo to refresh before sending.",
@@ -3626,7 +3645,12 @@ class ClaudeAgentSession implements AgentSession {
       nativeHandle: this.claudeSessionId,
       metadata: {
         ...persistedConfig,
-        ...(this.shared ? { claudeSessionScope: this.shared.scope } : {}),
+        ...(this.shared
+          ? {
+              claudeSessionScope: this.shared.scope,
+              claudeEnvironmentRevision: this.shared.environmentRevision,
+            }
+          : {}),
         ...(this.shared?.promptIds
           ? {
               claudeRewind: {
@@ -4323,6 +4347,8 @@ class ClaudeAgentSession implements AgentSession {
   }
 
   private async launchQuery(launchMode: PermissionMode): Promise<Query> {
+    // Controls and slash-command discovery can start a query outside startTurn.
+    if (this.shared && !this.activeForegroundTurnId) await this.checkSharedSession();
     if (this.queryRestartNeeded && this.query) {
       await this.retireQuery();
     }
