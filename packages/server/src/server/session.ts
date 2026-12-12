@@ -3522,6 +3522,8 @@ export class Session {
         return this.handleProviderSubagentListRequest(msg);
       case "agent.background_work.list.request":
         return this.handleAgentBackgroundWorkListRequest(msg);
+      case "agent.claude_session.transfer.request":
+        return this.handleClaudeSessionTransfer(msg);
       case "agent.background_work.stop.request":
         return this.handleAgentBackgroundWorkStopRequest(msg);
       case "agent.queue.sync.request":
@@ -9749,6 +9751,27 @@ export class Session {
         },
       });
     }
+  }
+
+  private async handleClaudeSessionTransfer(
+    msg: Extract<SessionInboundMessage, { type: "agent.claude_session.transfer.request" }>,
+  ) {
+    const { requestId, agentId } = msg;
+    let released = false;
+    let error: string | null = null;
+    try {
+      const target = await this.resolveVisibleAgent(agentId);
+      if ("error" in target) throw new Error(target.error);
+      released = await this.agentManager.transferClaudeSession(msg);
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause);
+      released =
+        (await this.agentStorage.get(agentId))?.persistence?.metadata?.claudeReleased === true;
+    }
+    this.emit({
+      type: "agent.claude_session.transfer.response",
+      payload: { requestId, agentId, error, released },
+    });
   }
 
   private async handleAgentBackgroundWorkStopRequest(

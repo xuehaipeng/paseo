@@ -1,0 +1,414 @@
+import { createHash } from "node:crypto";
+import { readFile, readdir, stat, open } from "node:fs/promises";
+import { homedir } from "node:os";
+import path from "node:path";
+import pLimit from "p-limit";
+import { z } from "zod";
+import { execCommand } from "../../../../utils/spawn.js";
+import { createRealpathAwarePathMatcher } from "../../../../utils/path.js";
+import { claudeConfigDir, claudeTranscriptPath } from "./project-dir.js";
+
+const uuid = z.string().regex(/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i);
+const folder = z.object({ path: z.string() });
+const recordSchema = z.object({
+  sessionId: z.string(),
+  cliSessionId: uuid.nullish(),
+  cwd: z.string(),
+  isArchived: z.boolean().optional(),
+  worktreePath: z.string().nullish(),
+  startedFromEnvironmentId: z.string().nullish(),
+  forkedFromSessionId: z.string().nullish(),
+  requestedAdditionalFolders: z.array(folder).optional(),
+  startAddedFolders: z.array(folder).optional(),
+  model: z.string().nullish(),
+  effort: z.enum(["low", "medium", "high", "xhigh", "max"]).nullish(),
+});
+type DesktopRecord = z.infer<typeof recordSchema>;
+const presetSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  target: z.object({
+    kind: z.string(),
+    additionalFolders: z.array(z.union([folder, z.string()])).optional(),
+  }),
+  settings: z
+    .object({
+      modelId: z.string().optional(),
+      effort: recordSchema.shape.effort,
+      env: z.record(z.string(), z.string()).optional(),
+      environmentVariables: z.record(z.string(), z.string()).optional(),
+    })
+    .optional(),
+});
+const profileSchema = z.object({
+  oauthAccount: z
+    .object({
+      accountUuid: z.string(),
+      organizationUuid: z.string(),
+      emailAddress: z.string().optional(),
+    })
+    .optional(),
+});
+const messageSchema = z.object({
+  type: z.string(),
+  uuid: z.string().optional(),
+  isSidechain: z.boolean().optional(),
+  message: z.object({ stop_reason: z.string().nullish() }).optional(),
+});
+
+function missing(error: unknown) {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
+}
+
+async function jsonFile(file: string): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(file, "utf8"));
+  } catch (error) {
+    if (missing(error)) return;
+    throw new Error("Cannot read Claude session metadata.", { cause: error });
+  }
+}
+
+async function children(dir: string) {
+  try {
+    return await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (missing(error)) return [];
+    throw error;
+  }
+}
+
+function desktopRoot() {
+  if (process.platform === "darwin")
+    return path.join(homedir(), "Library", "Application Support", "Claude");
+  if (process.platform === "win32" && process.env.APPDATA)
+    return path.join(process.env.APPDATA, "Claude");
+  return path.join(process.env.XDG_CONFIG_HOME ?? path.join(homedir(), ".config"), "Claude");
+}
+
+interface CachedRecord {
+  stamp: string;
+  record: DesktopRecord;
+}
+const cache = new Map<string, CachedRecord>();
+const readSlot = pLimit(8);
+
+async function readRecord(file: string) {
+  const info = await stat(file);
+  const stamp = [info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":");
+  const cached = cache.get(file);
+  if (cached?.stamp === stamp) return cached.record;
+  const data = await jsonFile(file);
+  const parsed = recordSchema.safeParse(data);
+  if (!parsed.success) {
+    // An unsupported Desktop record must never be rediscovered as a CLI-only session.
+    const identity = z.object({ cliSessionId: uuid.nullish() }).safeParse(data);
+    if (!identity.success)
+      throw new Error("Claude Desktop session metadata is unavailable or incompatible.");
+    return { sessionId: "", cwd: "", cliSessionId: identity.data.cliSessionId, isArchived: true };
+  }
+  if (cache.size >= 4096) cache.clear();
+  cache.set(file, { stamp, record: parsed.data });
+  return parsed.data;
+}
+
+function sessionPreferences(
+  record: DesktopRecord | undefined,
+  preset: z.infer<typeof presetSchema> | undefined,
+) {
+  return {
+    environmentName: preset?.name,
+    model: record?.model ?? preset?.settings?.modelId,
+    effort: record?.effort ?? preset?.settings?.effort,
+  };
+}
+
+export async function readDesktopSessions(env: NodeJS.ProcessEnv, root = desktopRoot()) {
+  const configDir = claudeConfigDir(env);
+  const profilePath = env.CLAUDE_CONFIG_DIR
+    ? path.join(configDir, ".claude.json")
+    : path.join(homedir(), ".claude.json");
+  const raw = await jsonFile(profilePath);
+  const profile = raw === undefined ? undefined : profileSchema.parse(raw).oauthAccount;
+  const account = profile?.accountUuid;
+  const org = profile?.organizationUuid;
+  const scope = createHash("sha256")
+    .update(JSON.stringify([configDir, account, org]))
+    .digest("hex");
+  const dir = path.join(root, "claude-code-sessions");
+  const records = new Map<string, DesktopRecord>();
+  const forbidden = new Set<string>();
+  const desktopIds = new Map<string, string>();
+  const folders = await children(dir);
+  for (const owner of folders) {
+    if (!owner.isDirectory()) continue;
+    const base = path.join(dir, owner.name);
+    for (const group of await children(base)) {
+      if (!group.isDirectory()) continue;
+      const folderPath = path.join(base, group.name);
+      const own = owner.name === account && group.name === org;
+      const files = (await children(folderPath)).filter(
+        (f) => f.isFile() && /^local_.*\.json$/.test(f.name),
+      );
+      await Promise.all(
+        files.map((f) =>
+          readSlot(async () => {
+            const row = await readRecord(path.join(folderPath, f.name));
+            if (!row.cliSessionId) return;
+            if (!own) {
+              forbidden.add(row.cliSessionId);
+              return;
+            }
+            records.set(row.cliSessionId, row);
+            desktopIds.set(row.sessionId, row.cliSessionId);
+          }),
+        ),
+      );
+    }
+  }
+  const presets = new Map<string, z.infer<typeof presetSchema>>();
+  if (account && records.size) {
+    const data = await jsonFile(path.join(root, "ccd-session-presets.json"));
+    const parsed = z
+      .object({ byAccount: z.record(z.string(), z.object({ presets: z.array(z.unknown()) })) })
+      .safeParse(data);
+    if (parsed.success)
+      for (const item of parsed.data.byAccount[account]?.presets ?? []) {
+        const preset = presetSchema.safeParse(item);
+        if (preset.success) presets.set(preset.data.id, preset.data);
+      }
+  }
+  function lookup(id: string) {
+    if (!uuid.safeParse(id).success) return null;
+    const record = records.get(id);
+    if (record?.isArchived || (!record && forbidden.has(id))) return null;
+    const presetId = record?.startedFromEnvironmentId;
+    const preset = presetId ? presets.get(presetId) : undefined;
+    if (presetId && preset?.target.kind !== "local") return null;
+    if (record?.worktreePath && !createRealpathAwarePathMatcher(record.cwd)(record.worktreePath))
+      return null;
+    return {
+      record,
+      preset,
+      ...sessionPreferences(record, preset),
+      forkedFrom: record?.forkedFromSessionId
+        ? desktopIds.get(record.forkedFromSessionId)
+        : undefined,
+    };
+  }
+  return { lookup, scope, profile };
+}
+
+// Read a bounded tail. A partial final line, pending tool call or an ambiguous
+// tail must never be imported as a complete, immutable turn.
+export async function readClaudeTail(file: string) {
+  const fd = await open(file, "r");
+  try {
+    const before = await fd.stat();
+    const bytes = Buffer.alloc(Math.min(before.size, 4 * 1024 * 1024));
+    const start = before.size - bytes.length;
+    const { bytesRead } = await fd.read(bytes, 0, bytes.length, start);
+    const after = await fd.stat();
+    if (
+      bytesRead !== bytes.length ||
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs
+    )
+      throw new Error("Claude is still saving this session. Retry when it finishes.");
+    const rows = bytes.toString("utf8").split("\n");
+    for (let i = rows.length - 1; i >= (start ? 1 : 0); i--) {
+      const line = rows[i];
+      if (!line.trim()) continue;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(line);
+      } catch {
+        break;
+      }
+      const parsed = messageSchema.safeParse(raw);
+      if (!parsed.success) break;
+      if (parsed.data.isSidechain) continue;
+      const entry = parsed.data;
+      if (entry.type === "user") break;
+      if (entry.type !== "assistant") continue;
+      if (
+        entry.uuid &&
+        ["end_turn", "stop_sequence", "max_tokens", "refusal"].includes(
+          entry.message?.stop_reason ?? "",
+        )
+      )
+        return entry.uuid;
+      break;
+    }
+    throw new Error(
+      "Claude has not saved a complete reply yet. Finish the turn in Claude and retry.",
+    );
+  } finally {
+    await fd.close();
+  }
+}
+
+// A SendMessage reply can change only a child file. Include the sidechains in
+// snapshot checks so a concurrent append never becomes a permanently partial row.
+export async function claudeChildRevision(file: string) {
+  const pending = [path.join(path.dirname(file), path.basename(file, ".jsonl"), "subagents")];
+  const files: string[] = [];
+  while (pending.length) {
+    const dir = pending.pop()!;
+    for (const entry of await children(dir)) {
+      const target = path.join(dir, entry.name);
+      if (entry.isDirectory()) pending.push(target);
+      else if (
+        entry.isFile() &&
+        (entry.name.endsWith(".jsonl") || entry.name.endsWith(".meta.json"))
+      )
+        files.push(target);
+    }
+  }
+  const stamps = await Promise.all(
+    files.sort().map((target) =>
+      readSlot(async () => {
+        const info = await stat(target);
+        return [target, info.ino, info.size, info.mtimeMs, info.ctimeMs];
+      }),
+    ),
+  );
+  return createHash("sha256").update(JSON.stringify(stamps)).digest("hex");
+}
+
+export async function verifyClaudeSnapshot(input: {
+  file: string;
+  tail: string;
+  childRevision: string;
+}) {
+  const [tail, childRevision] = await Promise.all([
+    readClaudeTail(input.file),
+    claudeChildRevision(input.file),
+  ]);
+  if (tail !== input.tail || childRevision !== input.childRevision)
+    throw new Error("Claude history changed while opening. Try again.");
+}
+
+export function assertClaudeAvailable(raw: unknown, id: string, cwd: string, ownPid?: number) {
+  const entries = z
+    .array(
+      z.object({ sessionId: z.string().optional(), pid: z.number().optional(), cwd: z.string() }),
+    )
+    .parse(raw);
+  const matches = createRealpathAwarePathMatcher(cwd);
+  for (const entry of entries) {
+    if (ownPid && entry.pid === ownPid) continue;
+    if (entry.sessionId === id || (!entry.sessionId && matches(entry.cwd)))
+      throw new Error(
+        "This conversation is open in Claude Code. Close it there before continuing in Paseo.",
+      );
+  }
+}
+
+interface InspectOptions {
+  sessionId: string;
+  cwd: string;
+  scope?: string;
+  ownPid?: number;
+}
+type LocalSession = NonNullable<
+  ReturnType<Awaited<ReturnType<typeof readDesktopSessions>>["lookup"]>
+>;
+async function resolveFolders(
+  cwd: string,
+  { record, preset }: LocalSession,
+  env: NodeJS.ProcessEnv,
+) {
+  const directories = new Set<string>();
+  // Editing a preset later must not expand access for an existing session.
+  const knownFolders = record?.requestedAdditionalFolders ?? record?.startAddedFolders;
+  for (const additional of [
+    ...(knownFolders ?? preset?.target.additionalFolders ?? []),
+    ...(record?.startAddedFolders ?? []),
+  ]) {
+    directories.add(typeof additional === "string" ? additional : additional.path);
+  }
+  for (const directory of [cwd, ...directories]) {
+    if (!path.isAbsolute(directory) || !(await stat(directory).catch(() => null))?.isDirectory())
+      throw new Error("A Claude environment folder is unavailable.");
+  }
+  const vars = { ...preset?.settings?.env, ...preset?.settings?.environmentVariables };
+  if (Object.entries(vars).some(([name, value]) => env[name] !== value))
+    throw new Error("The host environment does not match this Claude Desktop preset.");
+  return directories;
+}
+export function claudeSessionSharing(env: Record<string, string>, binary: () => Promise<string>) {
+  async function run(args: string[], cwd: string): Promise<unknown> {
+    const command = await binary();
+    try {
+      const { stdout } = await execCommand(command, args, {
+        cwd,
+        env,
+        shell: false,
+        timeout: 12000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      // JSON parser errors can echo account information from the command's output.
+      // Keep all CLI diagnostics inside the host boundary.
+      return args[0] === "--desktop" ? undefined : JSON.parse(stdout);
+    } catch {
+      if (args[0] === "--desktop")
+        throw new Error(
+          "Cannot open Claude Desktop. Check the host’s desktop and subscription sign-in, or return to Paseo.",
+        );
+      throw new Error(
+        "Cannot verify Claude session ownership. Check the host’s Claude CLI and retry.",
+      );
+    }
+  }
+  return {
+    async inspect({ sessionId, cwd, scope, ownPid }: InspectOptions) {
+      const catalog = await readDesktopSessions(env);
+      const entry = catalog.lookup(sessionId);
+      if (!entry || (scope && scope !== catalog.scope))
+        throw new Error("Claude account or environment changed. Reopen the original profile.");
+      const { record } = entry;
+      if (record && !createRealpathAwarePathMatcher(cwd)(record.cwd))
+        throw new Error("Claude's working directory changed. Reopen the original worktree.");
+      if (record) {
+        const auth = z
+          .object({
+            loggedIn: z.boolean(),
+            orgId: z.string().optional(),
+            email: z.string().optional(),
+          })
+          .parse(await run(["auth", "status", "--json"], cwd));
+        const profile = catalog.profile;
+        if (
+          !auth.loggedIn ||
+          !profile?.emailAddress ||
+          auth.orgId !== profile.organizationUuid ||
+          auth.email !== profile.emailAddress
+        )
+          throw new Error(
+            "Claude Desktop and the host CLI must use the same account and organization.",
+          );
+      }
+      const directories = await resolveFolders(cwd, entry, env);
+      const file = await claudeTranscriptPath({ cwd, sessionId, configDir: claudeConfigDir(env) });
+      const [tail, childRevision] = await Promise.all([
+        readClaudeTail(file),
+        claudeChildRevision(file),
+      ]);
+      assertClaudeAvailable(await run(["agents", "--json"], cwd), sessionId, cwd, ownPid);
+      return {
+        scope: catalog.scope,
+        tail,
+        file,
+        childRevision,
+        model: entry.model,
+        effort: entry.effort,
+        additionalDirectories: [...directories],
+      };
+    },
+    async openDesktop(sessionId: string, cwd: string) {
+      await run(["--desktop", "--resume", uuid.parse(sessionId)], cwd);
+    },
+  };
+}
+export type ClaudeSessionSharing = ReturnType<typeof claudeSessionSharing>;

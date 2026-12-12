@@ -182,6 +182,28 @@ function resolveSnapshotFields(
   return { title, createdAt: existing?.createdAt, internal };
 }
 
+function preserveClaudeOwnership(
+  record: StoredAgentRecord,
+  existing: StoredAgentRecord | null | undefined,
+) {
+  if (
+    existing?.provider === "claude" &&
+    record.provider === "claude" &&
+    record.persistence &&
+    existing.persistence?.sessionId === record.persistence.sessionId &&
+    existing.persistence.metadata?.claudeSessionScope
+  ) {
+    record.persistence = {
+      ...record.persistence,
+      metadata: {
+        ...record.persistence.metadata,
+        claudeSessionScope: existing.persistence.metadata.claudeSessionScope,
+        claudeReleased: existing.persistence.metadata.claudeReleased === true,
+      },
+    };
+  }
+}
+
 function mergeStoredAgentSnapshot(
   agent: ManagedAgent,
   existing: StoredAgentRecord | null | undefined,
@@ -200,6 +222,7 @@ function mergeStoredAgentSnapshot(
   if (existing && existing.archivedAt !== undefined) {
     record.archivedAt = existing.archivedAt;
   }
+  preserveClaudeOwnership(record, existing);
   if (existing?.background) {
     record.background = true;
   }
@@ -389,6 +412,33 @@ export class AgentStorage {
   async upsert(record: StoredAgentRecord): Promise<void> {
     await this.load();
     await this.queueRecordWrite(record);
+  }
+
+  async setClaudeOwnership(agentId: string, sessionId: string, scope: string, released: boolean) {
+    await this.load();
+    return this.queueRecordMutation(agentId, (record) => {
+      if (
+        !record ||
+        record.archivedAt ||
+        record.internal ||
+        record.background ||
+        record.provider !== "claude" ||
+        record.persistence?.sessionId !== sessionId
+      )
+        throw new Error("The Claude session changed. Reopen the conversation.");
+      return {
+        ...record,
+        resumeOnStartup: false,
+        persistence: {
+          ...record.persistence,
+          metadata: {
+            ...record.persistence.metadata,
+            claudeSessionScope: scope,
+            claudeReleased: released,
+          },
+        },
+      };
+    });
   }
 
   private queueRecordWrite(record: StoredAgentRecord): Promise<void> {

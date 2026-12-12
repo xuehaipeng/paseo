@@ -194,18 +194,61 @@ export class ProviderSubagentStore {
   }
 
   /**
-   * Applies the child events of a provider history read. Children the parent already holds,
-   * listed or retired, are skipped: like the parent's, their owned history is never changed.
+   * Claude can resume a child via SendMessage without adding a parent prompt.
+   * Reconcile complete child turns independently and leave retired children alone.
    */
   async applyHistory(
     parentAgentId: string,
     events: readonly { provider: AgentProvider; event: ProviderSubagentInputEvent }[],
   ): Promise<ProviderSubagentStoreEvent[]> {
-    const held = new Set(
-      (await this.timeline.listChildren(parentAgentId)).map((child) => child.subagentId),
+    const held = new Map(
+      (await this.timeline.listChildren(parentAgentId)).map((child) => [child.subagentId, child]),
     );
-    const filtered = events.filter(({ event }) => !held.has(event.id));
-    return this.applyBatch(parentAgentId, filtered);
+    const updates = await this.applyBatch(
+      parentAgentId,
+      events.filter(({ event }) => !held.has(event.id)),
+    );
+    const groups = new Map<string, ProviderSubagentInputEvent[]>();
+    for (const { provider, event } of events) {
+      const known = held.get(event.id);
+      if (
+        provider !== "claude" ||
+        !known ||
+        known.retired ||
+        known.descriptor?.provider !== "claude"
+      )
+        continue;
+      const group = groups.get(event.id) ?? [];
+      group.push(event);
+      groups.set(event.id, group);
+    }
+    for (const [subagentId, group] of groups) {
+      const last = group.findLast((e) => e.type === "upsert");
+      if (last?.status === "running") continue;
+      const entries = group.flatMap((e) =>
+        e.type === "timeline" ? [{ provider: "claude", item: e.item, timestamp: e.timestamp }] : [],
+      );
+      if (!entries.length) continue;
+      const result = await this.timeline.reconcileProviderHistory(
+        childScope(parentAgentId, subagentId),
+        entries,
+      );
+      if (result.kind !== "appended") continue;
+      for (const { row, epoch } of result.commits)
+        updates.push({
+          type: "timeline",
+          parentAgentId,
+          subagentId,
+          provider: "claude",
+          row,
+          epoch,
+        });
+      if (last) {
+        const update = await this.apply(parentAgentId, "claude", last);
+        if (update) updates.push(update);
+      }
+    }
+    return updates;
   }
 
   /** The parent's listed children, oldest first. Retired children are not listed. */

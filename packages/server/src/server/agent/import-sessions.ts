@@ -27,6 +27,7 @@ const METADATA_GENERATION_PROMPT_PREFIX =
   "Generate metadata for a coding agent based on the user prompt.";
 const IMPORT_SESSION_SEARCH_SCAN_LIMIT = 500;
 export type ImportSessionAgentManager = AgentLoaderManager &
+  Partial<Pick<AgentManager, "validateClaudeSelection">> &
   Pick<
     AgentManager,
     | "archiveSnapshot"
@@ -45,6 +46,7 @@ const providerSessionImportMutations = new WeakMap<
 >();
 
 export interface NormalizedImportAgentRequest {
+  sharedClaude?: boolean;
   provider: AgentProvider;
   providerHandleId: string;
   cwd?: string;
@@ -109,12 +111,15 @@ export function normalizeImportAgentRequest(
   if (!provider || !providerHandleId) {
     return { error: "Import requires providerId and providerHandleId" };
   }
+  if (msg.sharedClaude && provider !== "claude")
+    return { error: "Session sharing requires Claude Code" };
   if (msg.workspaceId && msg.newWorkspace) {
     return { error: "Import targets either workspaceId or a new workspace, not both" };
   }
   return {
     provider: provider as AgentProvider,
     providerHandleId,
+    ...(msg.sharedClaude ? { sharedClaude: true } : {}),
     cwd: msg.cwd,
     workspaceId: msg.workspaceId,
     newWorkspace: msg.newWorkspace,
@@ -129,11 +134,13 @@ export async function listImportableProviderSessions(
   const { request, agentManager, agentStorage, providerSnapshotManager } = input;
   const limit = request.limit ?? 20;
   const sinceTimestamp = parseRecentProviderSessionsSince(request.since);
-  const providerFilter = request.providers ? new Set(request.providers) : undefined;
+  const providers = request.sharedClaude ? ["claude"] : request.providers;
+  const providerFilter = providers ? new Set(providers) : undefined;
   const importedSessions = await collectImportedProviderSessions(
     agentManager,
     agentStorage,
     providerFilter,
+    request.sharedClaude,
   );
   const importedHandles = importedSessions.handles;
   const query = normalizeImportSessionQuery(request.query);
@@ -141,6 +148,7 @@ export async function listImportableProviderSessions(
 
   const listing = await agentManager.listImportableSessions({
     limit: listingLimit,
+    ...(request.sharedClaude ? { sharedClaude: true } : {}),
     ...(query ? { query } : {}),
     ...(query ? { scanLimit: IMPORT_SESSION_SEARCH_SCAN_LIMIT } : {}),
     providerFilter,
@@ -172,9 +180,14 @@ export async function listImportableProviderSessions(
     .sort((a, b) => b.lastActivityAt.getTime() - a.lastActivityAt.getTime())
     .slice(0, limit)
     .map((descriptor) =>
-      toRecentProviderSessionDescriptorPayload(descriptor, {
-        providerLabel: providerSnapshotManager.getProviderLabel(descriptor.provider),
-      }),
+      toRecentProviderSessionDescriptorPayload(
+        request.sharedClaude
+          ? { ...descriptor, firstPromptPreview: null, lastPromptPreview: null }
+          : descriptor,
+        {
+          providerLabel: providerSnapshotManager.getProviderLabel(descriptor.provider),
+        },
+      ),
     );
 
   return {
@@ -198,6 +211,32 @@ export async function importProviderSession(
   }
   const key = await resolveProviderSessionImportMutationKey(input);
   return serializeProviderSessionImport(input.agentManager, key, async () => {
+    if (input.request.sharedClaude) {
+      const records = await input.agentStorage.listByProviderSession(
+        input.request.provider,
+        input.request.providerHandleId,
+        { includePreviousSessions: true },
+      );
+      const existing = records.find(
+        (record) =>
+          !record.archivedAt &&
+          !record.internal &&
+          !record.background &&
+          record.persistence?.sessionId === input.request.providerHandleId,
+      );
+      if (existing && createRealpathAwarePathMatcher(cwd)(existing.cwd)) {
+        const snapshot = await ensureAgentLoaded(existing.id, input);
+        return {
+          snapshot,
+          timelineSize: (await input.agentManager.getTimeline(snapshot.id)).length,
+          createdWorkspace: null,
+        };
+      }
+      if (records.length) throw new Error("This Claude session is no longer available.");
+      if (input.request.provider !== "claude" || !input.agentManager.validateClaudeSelection)
+        throw new Error("Claude sharing is unavailable.");
+      await input.agentManager.validateClaudeSelection(input.request.providerHandleId, cwd);
+    }
     const placement = await input.workspaceProvisioning.runInImportWorkspace(
       {
         cwd,
@@ -227,6 +266,8 @@ async function importProviderSessionNow(
   if (activeRecord) {
     throw new Error(`Provider session is already imported: ${providerHandleId}`);
   }
+  if (input.request.sharedClaude && allMatchingRecords.length)
+    throw new Error("This Claude session is no longer available.");
   const archivedRecord = currentRecords.find((record) => record.archivedAt);
   if (archivedRecord?.persistence && archivedRecord.archivedAt) {
     if (!createRealpathAwarePathMatcher(cwd)(archivedRecord.cwd)) {
@@ -268,6 +309,7 @@ async function importProviderSessionNow(
   }
 
   const snapshot = await input.agentManager.importProviderSession({
+    ...(input.request.sharedClaude ? { sharedClaude: true } : {}),
     provider,
     providerHandleId,
     cwd,
@@ -365,6 +407,7 @@ async function collectImportedProviderSessions(
   agentManager: Pick<AgentManager, "listAgents">,
   agentStorage: Pick<AgentStorage, "listAll">,
   providerFilter: Set<string> | undefined,
+  hideArchived = false,
 ): Promise<{ handles: Set<string>; count: number }> {
   const handles = new Set<string>();
   const sessions = new Set<string>();
@@ -386,6 +429,7 @@ async function collectImportedProviderSessions(
   for (const agent of agentManager.listAgents()) {
     const storedRecord = storedRecordsById.get(agent.id);
     if (
+      !hideArchived &&
       storedRecord?.archivedAt &&
       !storedRecord.background &&
       !storedRecord.internal &&
@@ -398,7 +442,7 @@ async function collectImportedProviderSessions(
   }
 
   for (const record of records) {
-    if (record.archivedAt && !record.background && !record.internal) {
+    if (!hideArchived && record.archivedAt && !record.background && !record.internal) {
       continue;
     }
     collect(record.provider, record.persistence);

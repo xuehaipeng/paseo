@@ -153,6 +153,28 @@ export function createIdleRuntimeCleanup(options: Options) {
   }, 60_000);
   return {
     sweep,
+    // An explicit handoff skips the idle timer, never the permission, queue,
+    // descendant and provider checks that protect a running conversation.
+    async release(agentId: string, sessionId: string) {
+      const all = options.runtimes();
+      const root = all.find((item) => item.agentId === agentId);
+      if (!root)
+        return (
+          !stopped && !isProtected(agentId) && !all.some((item) => item.parentAgentId === agentId)
+        );
+      if (root.sessionId !== sessionId || root.provider !== "claude") return false;
+      const family = familyOf(root, all);
+      const current = () => !stopped && baselineAllows(family);
+      if (!current() || !(await providersAllow(family, current))) return false;
+      return root.closeIfEligible(() => {
+        const currentFamily = familyOf(root, options.runtimes());
+        return (
+          current() &&
+          currentFamily.length === family.length &&
+          currentFamily.every((item) => family.some((prior) => prior.identity === item.identity))
+        );
+      });
+    },
     setEnabled(value: boolean) {
       if (enabled === value) return;
       enabled = value;

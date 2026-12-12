@@ -37,6 +37,17 @@ function outboundMessage(type: SessionOutboundMessage["type"]): SessionOutboundM
 }
 
 describe("SessionAuthorization", () => {
+  test("a read-only paired client can list sessions but cannot take ownership", () => {
+    const reader = new SessionAuthorization(["workspace.read"]);
+    expect(reader.allowsInbound(inboundMessage("fetch_recent_provider_sessions_request"))).toBe(
+      true,
+    );
+    expect(reader.allowsInbound(inboundMessage("import_agent_request"))).toBe(false);
+    expect(reader.allowsInbound(inboundMessage("agent.claude_session.transfer.request"))).toBe(
+      false,
+    );
+  });
+
   test("owner authority covers every session operation", () => {
     const authorization = new SessionAuthorization(OWNER_PERMISSIONS);
 

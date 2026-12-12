@@ -26,6 +26,7 @@ export function planProviderHistory(input: {
   prompts: readonly TimelinePrompt[];
   provider: readonly TimelineEntry[];
   activeSegmentStartSeq?: number;
+  claudeChild?: boolean;
 }): ProviderHistoryPlan {
   const segmentStart = input.activeSegmentStartSeq ?? 0;
   const segmentRows =
@@ -36,6 +37,11 @@ export function planProviderHistory(input: {
       : input.prompts;
   const owned = ownedPrompts(segmentRows, segmentPrompts);
   const provider = providerPrompts(input.provider);
+  // The live Task tool publishes its initial delegation before Claude assigns
+  // the sidechain UUID. Only that first prompt in the same child can match by text.
+  const initial = owned.prompts[0];
+  if (input.claudeChild && initial && !initial.id && initial.text === provider[0]?.text)
+    initial.id = provider[0].id;
   if ([...owned.prompts, ...provider].some((prompt) => prompt.id === undefined)) {
     return { kind: "diverged", reason: "A prompt has no provider id" };
   }

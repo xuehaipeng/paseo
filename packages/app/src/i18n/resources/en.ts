@@ -480,6 +480,14 @@ export const en = {
       completed: "Context compacted",
     },
   },
+  claudeSessions: {
+    recent: "Recent Claude Code sessions",
+    fork: "Fork of {{id}}",
+    empty: "No matching sessions",
+    desktop: "Continue in Claude Desktop",
+    terminal: "Continue in terminal",
+    paseo: "Continue in Paseo",
+  },
   importSession: {
     title: "Import session",
     chooseHostTitle: "Import from host",

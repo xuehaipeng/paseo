@@ -14,6 +14,13 @@ import { openTestTimelineDatabase } from "../../timeline/testing.js";
 import type { ClaudeRewindSdk } from "./rewind.js";
 import { ClaudeAgentClient } from "./agent.js";
 import { claudeProjectDirSync } from "./project-dir.js";
+import {
+  readDesktopSessions,
+  assertClaudeAvailable,
+  readClaudeTail,
+  claudeChildRevision,
+  verifyClaudeSnapshot,
+} from "./shared-sessions.js";
 import { withClaudeReplayHistory } from "./transcript-history.js";
 import type { AgentSession, AgentStreamEvent } from "../../agent-sdk-types.js";
 import type { ClaudeQueryFactory } from "./query.js";
@@ -101,6 +108,139 @@ describe("ClaudeAgentSession persisted history load", () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     rmSync(tempRoot, { recursive: true, force: true });
+  });
+
+  test("uses the active Desktop profile and native fork ID without changing Desktop metadata", async () => {
+    const root = path.join(tempRoot, "desktop");
+    const dir = path.join(root, "claude-code-sessions");
+    const primary = path.join(dir, "active", "org");
+    const other = path.join(dir, "another", "org");
+    const parentId = "11111111-1111-4111-8111-111111111111";
+    const forkId = "22222222-2222-4222-8222-222222222222";
+    const foreignId = "33333333-3333-4333-8333-333333333333";
+    const archivedId = "44444444-4444-4444-8444-444444444444";
+    for (const dest of [primary, other, configDir]) mkdirSync(dest, { recursive: true });
+    const profile = path.join(configDir, ".claude.json");
+    writeFileSync(
+      profile,
+      JSON.stringify({ oauthAccount: { accountUuid: "active", organizationUuid: "org" } }),
+    );
+    const preset = path.join(root, "ccd-session-presets.json");
+    const content = JSON.stringify({
+      byAccount: {
+        active: { presets: [{ id: "local", name: "Design", target: { kind: "local", cwd } }] },
+      },
+    });
+    writeFileSync(preset, content);
+    const parent = { sessionId: "local_parent", cwd, cliSessionId: parentId };
+    writeFileSync(path.join(primary, "local_parent.json"), JSON.stringify(parent));
+    writeFileSync(
+      path.join(primary, "local_empty.json"),
+      JSON.stringify({ sessionId: "local_empty", cwd }),
+    );
+    writeFileSync(
+      path.join(other, "local_copy.json"),
+      JSON.stringify({ ...parent, isArchived: true }),
+    );
+    writeFileSync(
+      path.join(other, "local_private.json"),
+      JSON.stringify({ ...parent, cliSessionId: foreignId }),
+    );
+    writeFileSync(
+      path.join(primary, "local_archived.json"),
+      JSON.stringify({
+        ...parent,
+        cliSessionId: archivedId,
+        isArchived: true,
+        sessionId: "local_archived",
+      }),
+    );
+    writeFileSync(
+      path.join(primary, "local_fork.json"),
+      JSON.stringify({
+        sessionId: "local_fork",
+        cwd,
+        worktreePath: cwd,
+        cliSessionId: forkId,
+        forkedFromSessionId: parent.sessionId,
+        startedFromEnvironmentId: "local",
+      }),
+    );
+    const catalog = await readDesktopSessions(process.env, root);
+    expect(catalog.lookup(parentId)?.record?.sessionId).toBe(parent.sessionId);
+    expect(catalog.lookup(forkId)).toMatchObject({
+      environmentName: "Design",
+      forkedFrom: parentId,
+      record: { cwd },
+    });
+    expect(catalog.lookup(foreignId)).toBeNull();
+    expect(catalog.lookup(archivedId)).toBeNull();
+    expect(catalog.lookup("../private")).toBeNull();
+    expect(fs.readFileSync(preset, "utf8")).toEqual(content);
+    writeFileSync(
+      profile,
+      JSON.stringify({ oauthAccount: { accountUuid: "another", organizationUuid: "org" } }),
+    );
+    const switched = await readDesktopSessions(process.env, root);
+    expect(switched.scope).not.toEqual(catalog.scope);
+    expect(switched.lookup(forkId)).toBeNull();
+  });
+
+  test("blocks idle writers and incomplete tool calls while excluding Paseo's own process", async () => {
+    const openSession = { sessionId: SESSION_ID, cwd, pid: 45, status: "idle" };
+    expect(() => assertClaudeAvailable([openSession], SESSION_ID, cwd, 46)).toThrow(
+      /open in Claude/,
+    );
+    expect(() => assertClaudeAvailable([openSession], SESSION_ID, cwd, 45)).not.toThrow();
+    expect(() => assertClaudeAvailable([{ cwd, pid: 43 }], SESSION_ID, cwd)).toThrow(
+      /open in Claude/,
+    );
+    const file = transcriptPath();
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      JSON.stringify({ type: "assistant", uuid: "a", message: { stop_reason: "tool_use" } }),
+    );
+    await expect(readClaudeTail(file)).rejects.toThrow(/complete reply/);
+  });
+
+  test("rejects a snapshot when only a child sidechain advances during replay", async () => {
+    const file = transcriptPath();
+    const children = path.join(path.dirname(file), SESSION_ID, "subagents");
+    mkdirSync(children, { recursive: true });
+    writeFileSync(
+      file,
+      JSON.stringify({ type: "assistant", uuid: "a", message: { stop_reason: "end_turn" } }),
+    );
+    const snapshot = { file, tail: "a", childRevision: await claudeChildRevision(file) };
+    await verifyClaudeSnapshot(snapshot);
+    writeFileSync(
+      path.join(children, "agent-child.jsonl"),
+      JSON.stringify({ type: "user", uuid: "b", isSidechain: true }),
+    );
+    await expect(verifyClaudeSnapshot(snapshot)).rejects.toThrow(/history changed/);
+  });
+
+  test("resumes only the active conversation when an idle writer created a sibling turn", async () => {
+    const file = transcriptPath();
+    mkdirSync(path.dirname(file), { recursive: true });
+    const rows = [
+      { uuid: "a", parentUuid: null },
+      { uuid: "b", parentUuid: "a" },
+      { uuid: "b-reply", parentUuid: "b" },
+      { uuid: "c", parentUuid: "a" },
+      { uuid: "d", parentUuid: "c" },
+    ];
+    writeFileSync(
+      file,
+      rows
+        .map((row) => JSON.stringify({ ...row, type: "user", message: { content: row.uuid } }))
+        .join("\n"),
+    );
+    const active = await withClaudeReplayHistory(file, async (history) =>
+      Array.fromAsync(history.parentEntries),
+    );
+    expect(active.map((entry) => entry.uuid)).toEqual(["a", "c", "d"]);
   });
 
   test("replays the chosen answer as readable text in a completed Claude question", async () => {

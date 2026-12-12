@@ -475,6 +475,8 @@ export function toRecentProviderSessionDescriptorPayload(
   options: RecentProviderSessionProjectionOptions,
 ): RecentProviderSessionDescriptorPayload {
   return {
+    ...(session.environmentName ? { environmentName: session.environmentName } : {}),
+    ...(session.forkedFrom ? { forkedFrom: session.forkedFrom } : {}),
     providerId: session.provider,
     providerLabel: options.providerLabel,
     providerHandleId: session.providerHandleId,
@@ -555,6 +557,8 @@ function projectPersistenceHandleForWire(
   if (!projected?.metadata) {
     return projected;
   }
+  delete projected.metadata.claudeSessionScope;
+  delete projected.metadata.claudeReleased;
   delete projected.metadata.mcpServers;
   delete projected.metadata.pluginAppendSystemPrompt;
   delete projected.metadata.daemonAppendSystemPrompt;

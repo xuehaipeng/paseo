@@ -101,6 +101,7 @@ import { type DraftConversation, useDraftTimeline } from "@/composer/draft/timel
 import { AgentTracks } from "@/panels/agent-tracks";
 import { OverlayDismissalScope } from "@/components/ui/overlay-dismissal";
 import { ParentAgentCallout, useParentAgentId } from "@/subagents/parent";
+import { ClaudeSessionActions } from "@/components/claude-sessions";
 import { useCreateFlowStore } from "@/stores/create-flow-store";
 import { buildDraftStoreKey, generateDraftId } from "@/stores/draft-keys";
 import {
@@ -1389,7 +1390,15 @@ const ChatAgentReadyContent = memo(function ChatAgentReadyContent({
   const dockContent = (
     <View style={styles.contentContainer} pointerEvents="box-none">
       {streamContent}
-
+      {hasAgentComposer && (
+        <ClaudeSessionActions
+          serverId={serverId}
+          agentId={agentId}
+          focused={isPaneFocused}
+          fullscreen={isComposerFullscreen}
+          archived={agentState.archivedAt}
+        />
+      )}
       {showHistorySyncError ? (
         <TimelineSyncErrorCallout isRetrying={isRetryingHistorySync} onRetry={retryTimelineSync} />
       ) : null}

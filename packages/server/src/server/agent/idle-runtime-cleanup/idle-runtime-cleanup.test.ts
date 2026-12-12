@@ -11,6 +11,7 @@ function deferred<T>() {
 }
 class Runtime {
   readonly identity = {};
+  provider = "test";
   busy = false;
   closed = false;
   resumable = true;
@@ -26,7 +27,7 @@ class Runtime {
       identity: this.identity,
       agentId: this.id,
       parentAgentId: this.parentAgentId,
-      provider: "test",
+      provider: this.provider,
       sessionId: this.resumable ? this.id : null,
       lastActivityAt: activity,
       isEligible: () => !this.closed && !this.busy && this.activity === activity,
@@ -41,6 +42,34 @@ class Runtime {
     };
   }
 }
+test("explicit Claude release ignores the idle timer and keeps queue, child and approval vetoes", async () => {
+  const { runtime, runtimes, cleanup, protect } = scenario(false);
+  runtime.provider = "claude";
+  const release = () => cleanup.release(runtime.id, runtime.id);
+  const child = new Runtime("child");
+  child.parentAgentId = runtime.id;
+  runtimes.push(child);
+  child.busy = true;
+  expect(await release()).toBe(false);
+  child.busy = false;
+  protect(true);
+  expect(await release()).toBe(false);
+  protect(false);
+  runtime.probe = async () => false;
+  expect(await release()).toBe(false);
+  runtime.probe = async () => true;
+  runtime.admitClose = async () => {
+    child.busy = true;
+  };
+  expect(await release()).toBe(false);
+  expect(runtime.closed).toBe(false);
+  child.busy = false;
+  runtime.admitClose = undefined;
+  expect(await release()).toBe(true);
+  expect(runtime.closed).toBe(true);
+  expect(child.closed).toBe(false);
+});
+
 function scenario(enabled = true) {
   const runtime = new Runtime();
   const runtimes = [runtime];

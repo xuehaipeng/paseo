@@ -485,6 +485,14 @@ export const ru: TranslationResources = {
       completed: "Контекст сжат",
     },
   },
+  claudeSessions: {
+    recent: "Недавние сеансы Claude Code",
+    fork: "Ветка {{id}}",
+    empty: "Нет подходящих сеансов",
+    desktop: "Продолжить в Claude Desktop",
+    terminal: "Продолжить в терминале",
+    paseo: "Продолжить в Paseo",
+  },
   importSession: {
     chooseHostTitle: en.importSession.chooseHostTitle,
     title: "Импортировать сессию",
