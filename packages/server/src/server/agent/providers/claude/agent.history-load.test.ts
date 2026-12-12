@@ -492,6 +492,97 @@ describe("ClaudeAgentSession persisted history load", () => {
     }
   }, 60_000);
 
+  test.skipIf(process.platform === "win32").each([
+    { target: "u2", reopen: false },
+    { target: "u2", reopen: true },
+    { target: "u1", reopen: false },
+    { target: "u1", reopen: true },
+  ])("continues a shared rewind to $target (reopen = $reopen)", async ({ target, reopen }) => {
+    const sessionId = "00000000-0000-4000-8000-000000000101";
+    const executable = path.join(tempRoot, "claude");
+    writeFileSync(executable, "#!/bin/sh\necho '[]'\n", { mode: 0o755 });
+    const launches: { sessionId?: string; resume?: string }[] = [];
+    const client = new ClaudeAgentClient({
+      logger: pino({ level: "silent" }),
+      resolveVersion: async () => "2.1.346",
+      resolveBinary: async () => executable,
+      queryFactory(input) {
+        launches.push({ sessionId: input.options.sessionId, resume: input.options.resume });
+        return replyFactory("new reply")(input);
+      },
+    });
+    const dir = path.dirname(transcriptPath());
+    mkdirSync(dir, { recursive: true });
+    const transcript = [1, 2]
+      .flatMap((i) => [
+        {
+          type: "user",
+          uuid: "u" + i,
+          parentUuid: i === 1 ? null : "a1",
+          sessionId,
+          cwd,
+          message: { role: "user", content: "prompt " + i },
+        },
+        {
+          type: "assistant",
+          uuid: "a" + i,
+          parentUuid: "u" + i,
+          sessionId,
+          cwd,
+          message: { role: "assistant", content: "reply " + i, stop_reason: "end_turn" },
+        },
+      ])
+      .map((row) => JSON.stringify(row) + "\n")
+      .join("");
+    const original = path.join(dir, sessionId + ".jsonl");
+    writeFileSync(original, transcript);
+    const { scope } = await readDesktopSessions(process.env);
+    let session = await client.resumeSession({
+      provider: "claude",
+      sessionId,
+      metadata: { cwd, claudeSessionScope: scope },
+    });
+    try {
+      await session.revertConversation!({ messageId: target });
+      const handle = session.describePersistence()!;
+      expect(handle.sessionId).not.toBe(sessionId);
+      expect(handle.metadata?.claudeSessionScope).toBe(scope);
+      if (reopen) {
+        await session.close();
+        session = await client.resumeSession(handle);
+      }
+      if (target === "u2") {
+        const history = await Array.fromAsync(session.streamHistory());
+        expect(history).toContainEqual(
+          expect.objectContaining({
+            type: "timeline",
+            item: expect.objectContaining({ type: "user_message", messageId: "u1" }),
+          }),
+        );
+      }
+      const live = await collectSessionTurnEvents(session, "next prompt");
+      expect(live.at(-1)?.type).toBe("turn_completed");
+      expect(launches).toEqual([
+        target === "u1" ? { sessionId: handle.sessionId } : { resume: handle.sessionId },
+      ]);
+      expect(fs.readFileSync(original, "utf8")).toBe(transcript);
+      if (target === "u2") {
+        // A later rewind still addresses the retained prompt by its Paseo ID.
+        const persisted = await client.resumeSession(handle);
+        try {
+          await expect(persisted.revertConversation!({ messageId: "u1" })).resolves.toEqual({
+            kind: "after",
+            retainedMessageId: null,
+          });
+        } finally {
+          await persisted.close();
+        }
+      }
+    } finally {
+      await session.close();
+    }
+  });
+
   test("rebinds ordered history before returning from rewind and accepts a live turn", async () => {
     const entries = [
       { type: "user", uuid: "u1", message: { content: "first" } },

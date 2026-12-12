@@ -559,6 +559,7 @@ function projectPersistenceHandleForWire(
   }
   delete projected.metadata.claudeSessionScope;
   delete projected.metadata.claudeReleased;
+  delete projected.metadata.claudeRewind;
   delete projected.metadata.mcpServers;
   delete projected.metadata.pluginAppendSystemPrompt;
   delete projected.metadata.daemonAppendSystemPrompt;

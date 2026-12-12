@@ -310,13 +310,24 @@ export async function claudeChildRevision(file: string) {
   return createHash("sha256").update(JSON.stringify(stamps)).digest("hex");
 }
 
+// A first-turn rewind reserves a new UUID. Until the CLI creates the file,
+// only that explicit reservation can stand in for a completed transcript.
+async function inspectTail(file: string, fresh = false) {
+  try {
+    return await readClaudeTail(file);
+  } catch (error) {
+    if (fresh && missing(error)) return { tail: undefined, canceledUserMessageId: undefined };
+    throw error;
+  }
+}
+
 export async function verifyClaudeSnapshot(input: {
   file: string;
-  tail: string;
+  tail: string | undefined;
   childRevision: string;
 }) {
   const [{ tail }, childRevision] = await Promise.all([
-    readClaudeTail(input.file),
+    inspectTail(input.file, input.tail === undefined),
     claudeChildRevision(input.file),
   ]);
   if (tail !== input.tail || childRevision !== input.childRevision)
@@ -339,11 +350,26 @@ export function assertClaudeAvailable(raw: unknown, id: string, cwd: string, own
   }
 }
 
+const rewindSchema = z.object({
+  sessionId: uuid,
+  fresh: z.boolean(),
+  environmentId: uuid.optional(),
+  promptIds: z.record(z.string(), z.string()),
+});
+
+export function sharedClaudeRewind(sessionId: string, data: unknown) {
+  if (data === undefined) return;
+  const rewind = rewindSchema.parse(data);
+  if (rewind.sessionId === sessionId) return rewind;
+}
+
 interface InspectOptions {
   sessionId: string;
   cwd: string;
   scope?: string;
   ownPid?: number;
+  fresh?: boolean;
+  environmentId?: string;
 }
 type LocalSession = NonNullable<
   ReturnType<Awaited<ReturnType<typeof readDesktopSessions>>["lookup"]>
@@ -396,9 +422,15 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
     }
   }
   return {
-    async inspect({ sessionId, cwd, scope, ownPid }: InspectOptions) {
+    async inspect({ sessionId, cwd, scope, ownPid, fresh, environmentId }: InspectOptions) {
       const catalog = await readDesktopSessions(env);
-      const entry = catalog.lookup(sessionId);
+      const native = catalog.lookup(sessionId);
+      // A local SDK fork has no Desktop record yet. Keep validating its
+      // source environment until Desktop supplies one for the fork.
+      const inherited = native && !native.record && environmentId;
+      const entry = inherited ? catalog.lookup(inherited) : native;
+      if (inherited && !entry?.record)
+        throw new Error("The original Claude Desktop environment is unavailable.");
       if (!entry || (scope && scope !== catalog.scope))
         throw new Error("Claude account or environment changed. Reopen the original profile.");
       const { record } = entry;
@@ -426,12 +458,13 @@ export function claudeSessionSharing(env: Record<string, string>, binary: () => 
       const directories = await resolveFolders(cwd, entry, env);
       const file = await claudeTranscriptPath({ cwd, sessionId, configDir: claudeConfigDir(env) });
       const [boundary, childRevision] = await Promise.all([
-        readClaudeTail(file),
+        inspectTail(file, fresh),
         claudeChildRevision(file),
       ]);
       assertClaudeAvailable(await run(["agents", "--json"], cwd), sessionId, cwd, ownPid);
       return {
         scope: catalog.scope,
+        environmentId: record?.cliSessionId ?? undefined,
         ...boundary,
         file,
         childRevision,

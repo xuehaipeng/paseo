@@ -111,6 +111,7 @@ import pLimit from "p-limit";
 import { createRealpathAwarePathMatcher } from "../../../../utils/path.js";
 import {
   claudeSessionSharing,
+  sharedClaudeRewind,
   readDesktopSessions,
   verifyClaudeSnapshot,
   type ClaudeSessionSharing,
@@ -527,7 +528,13 @@ type ClaudeImportDescriptorResult =
 
 type SharedClaudeRuntime = Awaited<ReturnType<ClaudeSessionSharing["inspect"]>> & {
   sharing: ClaudeSessionSharing;
+  promptIds?: Map<string, string>;
 };
+
+interface SharedRewindSource {
+  sessionId: string;
+  promptIds?: Map<string, string>;
+}
 
 interface ClaudeAgentSessionOptions {
   shared?: SharedClaudeRuntime;
@@ -1898,6 +1905,7 @@ export class ClaudeAgentClient implements AgentClient {
       cwd: merged.cwd,
     };
     const scope = handle.metadata?.claudeSessionScope;
+    const rewind = sharedClaudeRewind(handle.sessionId, handle.metadata?.claudeRewind);
     const sharing = claudeSessionSharing(
       this.buildProviderEnv(launchContext?.env),
       this.resolveBinary,
@@ -1906,7 +1914,14 @@ export class ClaudeAgentClient implements AgentClient {
       typeof scope === "string"
         ? {
             sharing,
-            ...(await sharing.inspect({ sessionId: handle.sessionId, cwd: merged.cwd, scope })),
+            promptIds: rewind && new Map(Object.entries(rewind.promptIds)),
+            ...(await sharing.inspect({
+              sessionId: handle.sessionId,
+              cwd: merged.cwd,
+              scope,
+              fresh: rewind?.fresh,
+              environmentId: rewind?.environmentId,
+            })),
           }
         : undefined;
     const claudeConfig = this.assertConfig(mergedConfig);
@@ -2688,7 +2703,7 @@ class ClaudeContextUsageState {
 }
 
 class ClaudeAgentSession implements AgentSession {
-  private readonly shared?: SharedClaudeRuntime;
+  private shared?: SharedClaudeRuntime;
   private canceledUserMessageId: string | null = null;
   claudeRuntime() {
     return {
@@ -2869,6 +2884,8 @@ class ClaudeAgentSession implements AgentSession {
       this.claudeSessionId = handle.sessionId;
       this.persistence = handle;
       this.historySessionId = handle.sessionId;
+      if (this.shared && this.shared.tail === undefined)
+        this.pendingFreshSessionId = handle.sessionId;
     } else {
       this.claudeSessionId = null;
       this.persistence = null;
@@ -2969,6 +2986,8 @@ class ClaudeAgentSession implements AgentSession {
         sessionId: this.claudeSessionId,
         cwd: this.config.cwd,
         scope: this.shared.scope,
+        environmentId: this.shared.environmentId,
+        fresh: this.pendingFreshSessionId === this.claudeSessionId,
         ownPid: this.childProcess?.pid,
       });
       const ownCancellation =
@@ -3601,6 +3620,16 @@ class ClaudeAgentSession implements AgentSession {
       metadata: {
         ...persistedConfig,
         ...(this.shared ? { claudeSessionScope: this.shared.scope } : {}),
+        ...(this.shared?.promptIds
+          ? {
+              claudeRewind: {
+                sessionId: this.claudeSessionId,
+                fresh: this.pendingFreshSessionId === this.claudeSessionId,
+                environmentId: this.shared.environmentId,
+                promptIds: Object.fromEntries(this.shared.promptIds),
+              },
+            }
+          : {}),
       },
     };
     return this.persistence;
@@ -3738,13 +3767,14 @@ class ClaudeAgentSession implements AgentSession {
     let target: ClaudeConversationRewindTarget;
     try {
       await this.ensureHistoryReady();
+      if (this.shared) await this.checkSharedSession();
       target = await this.resolveConversationRewindTarget(input.messageId);
+      if (target.kind === "fresh-session") {
+        await this.startFreshConversationSession();
+        return { kind: "after", retainedMessageId: null };
+      }
     } catch (error) {
       throw RewindNotAppliedError.from(error);
-    }
-    if (target.kind === "fresh-session") {
-      this.startFreshConversationSession();
-      return { kind: "after", retainedMessageId: null };
     }
     // A fork leaves the original session as it was; the rewind happened once this session
     // continues the fork instead.
@@ -3953,11 +3983,31 @@ class ClaudeAgentSession implements AgentSession {
     return candidates;
   }
 
+  private async rebindSharedConversation(sessionId: string, fresh: boolean) {
+    if (!this.shared) return;
+    const { sharing, scope, environmentId } = this.shared;
+    const snapshot = await sharing.inspect({
+      sessionId,
+      cwd: this.config.cwd,
+      scope,
+      environmentId,
+      fresh,
+    });
+    if (fresh && snapshot.tail !== undefined) throw new Error("Claude session already exists.");
+    this.shared = { sharing, ...snapshot, promptIds: new Map() };
+    this.canceledUserMessageId = null;
+  }
+
   private rebindConversationSession(sessionId: string): Promise<void> {
     const previousReady = this.ensureHistoryReady();
     const rebind = (async () => {
       await previousReady;
       await this.retireQuery();
+      const source =
+        this.shared && this.claudeSessionId
+          ? { sessionId: this.claudeSessionId, promptIds: this.shared.promptIds }
+          : undefined;
+      if (this.shared) await this.rebindSharedConversation(sessionId, false);
       if (this.closed) return;
       const oldSessionId = this.claudeSessionId;
       this.claudeSessionId = sessionId;
@@ -3973,7 +4023,7 @@ class ClaudeAgentSession implements AgentSession {
       this.rewindTurnAnchors.length = 0;
       this.taskState.reset();
       this.historySessionId = sessionId;
-      await this.loadPersistedHistory(sessionId);
+      await this.loadPersistedHistory(sessionId, source);
       if (this.closed) return;
       if (oldSessionId && oldSessionId !== sessionId) {
         this.dispatchEvents([
@@ -4006,10 +4056,14 @@ class ClaudeAgentSession implements AgentSession {
     return rebind;
   }
 
-  private startFreshConversationSession(): void {
+  private async startFreshConversationSession(): Promise<void> {
+    const sessionId = randomUUID();
+    if (this.shared) {
+      await this.retireQuery();
+      await this.rebindSharedConversation(sessionId, true);
+    }
     this.historySessionId = null;
     this.historyReady = Promise.resolve();
-    const sessionId = randomUUID();
     this.claudeSessionId = sessionId;
     this.pendingFreshSessionId = sessionId;
     this.persistence = null;
@@ -4103,7 +4157,36 @@ class ClaudeAgentSession implements AgentSession {
     }
   }
 
+  // SDK forks regenerate UUIDs. Only a fork we just created may link copied
+  // prompts to the IDs already acknowledged in Paseo's timeline.
+  private rememberForkedPrompt(entry: ClaudeHistoryEntry, source: SharedRewindSource) {
+    if (
+      entry.type !== "user" ||
+      typeof entry.uuid !== "string" ||
+      entry.isSidechain ||
+      isToolResultUserEntry(entry)
+    )
+      return;
+    const origin = toObjectRecord(entry.forkedFrom);
+    if (origin?.sessionId !== source.sessionId || typeof origin.messageUuid !== "string") return;
+    this.shared?.promptIds?.set(
+      entry.uuid,
+      source.promptIds?.get(origin.messageUuid) ?? origin.messageUuid,
+    );
+  }
+
+  private restoreForkedPromptId(item: AgentTimelineItem): AgentTimelineItem {
+    if (item.type !== "user_message" || !item.messageId) return item;
+    const original = this.shared?.promptIds?.get(item.messageId);
+    return original ? { ...item, messageId: original } : item;
+  }
+
   private resolveClaudeMessageId(messageId: string): string {
+    if (this.shared?.promptIds) {
+      for (const [nativeId, originalId] of this.shared.promptIds) {
+        if (originalId === messageId) return nativeId;
+      }
+    }
     return messageId;
   }
 
@@ -4143,7 +4226,11 @@ class ClaudeAgentSession implements AgentSession {
           cut:
             previous === index - 1
               ? { kind: "at_target" }
-              : { kind: "after", retainedMessageId: anchor.userMessageId },
+              : {
+                  kind: "after",
+                  retainedMessageId:
+                    this.shared?.promptIds?.get(anchor.userMessageId) ?? anchor.userMessageId,
+                },
         };
       }
     }
@@ -6003,6 +6090,7 @@ class ClaudeAgentSession implements AgentSession {
       return { threadStartedSessionId: sessionId, notice: null };
     }
     if (this.claudeSessionId === sessionId) {
+      if (this.pendingFreshSessionId) this.persistence = null;
       this.pendingFreshSessionId = null;
       return { threadStartedSessionId: null, notice: null };
     }
@@ -6397,7 +6485,10 @@ class ClaudeAgentSession implements AgentSession {
     return this.historyReady;
   }
 
-  private async loadPersistedHistory(sessionId: string): Promise<void> {
+  private async loadPersistedHistory(
+    sessionId: string,
+    source?: SharedRewindSource,
+  ): Promise<void> {
     let historyPath: string | null = null;
     this.replayingHistory = true;
     try {
@@ -6418,6 +6509,7 @@ class ClaudeAgentSession implements AgentSession {
           history.parentEntries,
           replay,
           providerSubagentEvents,
+          source,
         );
         if (providerSubagentEvents.length > 0) {
           this.persistedProviderSubagentEvents = [
@@ -6464,9 +6556,11 @@ class ClaudeAgentSession implements AgentSession {
     entries: Iterable<ClaudeHistoryEntry> | AsyncIterable<ClaudeHistoryEntry>,
     replay: ClaudeReplayOwnership,
     providerSubagentEvents: Extract<AgentStreamEvent, { type: "provider_subagent" }>[],
+    source?: SharedRewindSource,
   ): Promise<PersistedTimelineEntry[]> {
     const timeline: PersistedTimelineEntry[] = [];
     for await (const entry of entries) {
+      if (source) this.rememberForkedPrompt(entry, source);
       await this.ingestPersistedHistoryEntry(entry, timeline, replay, providerSubagentEvents);
     }
     return timeline;
@@ -6591,7 +6685,7 @@ class ClaudeAgentSession implements AgentSession {
     if (items.length > 0) {
       for (const item of items) {
         timeline.push({
-          item,
+          item: this.restoreForkedPromptId(item),
           timestamp: historyTimestamp ?? undefined,
         });
       }

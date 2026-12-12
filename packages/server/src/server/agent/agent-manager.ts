@@ -9,6 +9,7 @@ import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
 import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
 import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
+import { sharedClaudeRewind } from "./providers/claude/shared-sessions.js";
 import { TimelineProjection } from "./timeline-projection.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
@@ -2584,6 +2585,7 @@ export class AgentManager {
         metadata: {
           ...handle.metadata,
           claudeSessionScope: record.persistence.metadata.claudeSessionScope,
+          claudeRewind: record.persistence.metadata.claudeRewind,
         },
       };
     }
@@ -2749,7 +2751,7 @@ export class AgentManager {
     )
       throw new Error("The Claude conversation is unavailable.");
     const { cwd, persistence } = record;
-    const { claudeSessionScope: scope, claudeReleased } = persistence.metadata ?? {};
+    const { claudeSessionScope: scope, claudeReleased, claudeRewind } = persistence.metadata ?? {};
     const released = claudeReleased === true;
     const live = this.agents.get(agentId);
     const occupied = live && !this.runtimeHasNoPendingWork(live);
@@ -2757,7 +2759,14 @@ export class AgentManager {
     if (occupied || (live && live.persistence?.sessionId !== sessionId))
       throw new Error("Finish the current work before switching apps.");
     const runtime = live?.session.claudeRuntime?.();
-    return { cwd, scope, runtime, released, skip: undefined };
+    return {
+      cwd,
+      scope,
+      claudeRewind: sharedClaudeRewind(sessionId, claudeRewind),
+      runtime,
+      released,
+      skip: undefined,
+    };
   }
 
   async transferClaudeSession({
@@ -2783,12 +2792,27 @@ export class AgentManager {
         target === "sync",
       );
       if (transfer.skip !== undefined) return transfer.skip;
-      const { cwd, scope, runtime } = transfer;
+      const { cwd, scope, runtime, claudeRewind } = transfer;
       const client = this.requireClient("claude");
       const sharing = client.claudeSharing;
       if (!sharing) throw new Error("Claude handoff is unavailable.");
-      const current = await sharing.inspect({ sessionId, cwd, scope, ownPid: runtime?.pid });
+      const { fresh, environmentId } = claudeRewind ?? {};
+      const current = await sharing.inspect({
+        sessionId,
+        cwd,
+        scope,
+        fresh,
+        environmentId,
+        ownPid: runtime?.pid,
+      });
       const outgoing = target === "terminal" || target === "desktop";
+      if (current.tail === undefined) {
+        if (outgoing)
+          throw new Error(
+            "Send a message in Paseo before switching this new conversation to Claude.",
+          );
+        return false;
+      }
       if (
         target === "sync" &&
         runtime?.tail === current.tail &&
@@ -2812,7 +2836,15 @@ export class AgentManager {
           throw new Error("The conversation changed during handoff. Try again.");
         if (!outgoing) {
           const session = await client.resumeSession(
-            { provider: "claude", sessionId, metadata: { cwd, claudeSessionScope: current.scope } },
+            {
+              provider: "claude",
+              sessionId,
+              metadata: {
+                cwd,
+                claudeSessionScope: current.scope,
+                claudeRewind,
+              },
+            },
             { cwd },
           );
           try {
