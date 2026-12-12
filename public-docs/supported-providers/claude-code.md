@@ -40,6 +40,8 @@ Open **Claude Code …** above the composer to switch apps. Resolve pending appr
 - **Continue in terminal** copies a resume command. Run it in the original directory on the host.
 - **Continue in Paseo** checks for new turns and returns control to Paseo. Use this if Desktop could not open. The handoff survives a daemon restart.
 
+When Claude resumes a subagent with `SendMessage`, open the original subagent to read the follow-up and its reply. Messages from other agents show the sender’s name when Claude records it. Nested agents stay under the agent that launched them.
+
 Paseo reads the host’s Claude metadata and leaves Claude’s settings and saved environments alone. Use the same account, organization and local worktree. Cloud sessions and sessions on another machine need a daemon where the transcript lives.
 
 ### Saved Desktop environments

@@ -35,13 +35,17 @@ export function planProviderHistory(input: {
     segmentStart > 0
       ? input.prompts.filter((prompt) => prompt.seqStart > segmentStart)
       : input.prompts;
-  const owned = ownedPrompts(segmentRows, segmentPrompts);
-  const provider = providerPrompts(input.provider);
-  // The live Task tool publishes its initial delegation before Claude assigns
-  // the sidechain UUID. Only that first prompt in the same child can match by text.
-  const initial = owned.prompts[0];
-  if (input.claudeChild && initial && !initial.id && initial.text === provider[0]?.text)
-    initial.id = provider[0].id;
+  const owned = ownedPrompts(segmentRows, segmentPrompts, input.claudeChild);
+  const provider = providerPrompts(input.provider, input.claudeChild);
+  // Claude's live task_started carries the prompt but no transcript UUID,
+  // both on launch and on SendMessage resumes. Match only at the same position
+  // in this child's history. Never replace an ID that Paseo already knows.
+  if (input.claudeChild) {
+    for (const [index, prompt] of owned.prompts.entries()) {
+      const replayed = provider[index];
+      if (!prompt.id && replayed?.text === prompt.text) prompt.id = replayed.id;
+    }
+  }
   if ([...owned.prompts, ...provider].some((prompt) => prompt.id === undefined)) {
     return { kind: "diverged", reason: "A prompt has no provider id" };
   }
@@ -71,15 +75,35 @@ export function planProviderHistory(input: {
   return { kind: "append", entries: input.provider.slice(next.start) };
 }
 
+// A peer can resume a Claude child. Keep the attributed card in the timeline
+// and use it as a boundary only when Claude delivered it as a standalone turn.
+function peerTurn(item: TimelineEntry["item"]): Prompt | null {
+  if (
+    item.type !== "tool_call" ||
+    item.name !== "agent_message" ||
+    !item.callId.startsWith("claude-peer-turn:") ||
+    item.detail.type !== "plain_text" ||
+    !item.detail.text ||
+    typeof item.metadata?.senderTaskId !== "string"
+  )
+    return null;
+  return { id: JSON.stringify([item.callId, item.metadata.senderTaskId]), text: item.detail.text };
+}
+
 function ownedPrompts(
   rows: readonly ProjectedTimelineRow[],
   prompts: readonly TimelinePrompt[],
+  claudeChild?: boolean,
 ): { prompts: Prompt[]; trailingUndeliveredPrompt: boolean } {
   const promptsBySeq = new Map(prompts.map((prompt) => [prompt.seqStart, prompt]));
   const acknowledged: Prompt[] = [];
   let trailingUndeliveredPrompt = false;
   for (const row of rows) {
-    if (row.item.type !== "user_message") continue;
+    if (row.item.type !== "user_message") {
+      const peer = claudeChild && peerTurn(row.item);
+      if (peer) acknowledged.push(peer);
+      continue;
+    }
     const prompt = promptsBySeq.get(row.seqStart);
     if (!prompt) continue;
     // A failed preflight leaves a visible attempt but cannot have advanced
@@ -96,11 +120,18 @@ function ownedPrompts(
   return { prompts: acknowledged, trailingUndeliveredPrompt };
 }
 
-function providerPrompts(entries: readonly TimelineEntry[]): ProviderPrompt[] {
+function providerPrompts(
+  entries: readonly TimelineEntry[],
+  claudeChild?: boolean,
+): ProviderPrompt[] {
   const prompts: ProviderPrompt[] = [];
   entries.forEach((entry, start) => {
     const { item } = entry;
-    if (item.type !== "user_message") return;
+    if (item.type !== "user_message") {
+      const peer = claudeChild && peerTurn(item);
+      if (peer) prompts.push({ ...peer, start });
+      return;
+    }
     const prompt: ProviderPrompt = {
       id: entry.providerMessageId ?? item.messageId,
       text: item.text,
