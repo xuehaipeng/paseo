@@ -107,6 +107,15 @@ import {
   type ClaudeRewindSdk,
 } from "./rewind.js";
 import { normalizeProviderReplayTimestamp } from "../../provider-history-timestamps.js";
+import pLimit from "p-limit";
+import { createRealpathAwarePathMatcher } from "../../../../utils/path.js";
+import {
+  claudeSessionSharing,
+  sharedClaudeRewind,
+  readDesktopSessions,
+  verifyClaudeSnapshot,
+  type ClaudeSessionSharing,
+} from "./shared-sessions.js";
 import { claudeConfigDir, claudeProjectDirSync, claudeTranscriptPath } from "./project-dir.js";
 import {
   compareWithLatestRelease,
@@ -517,7 +526,18 @@ type ClaudeImportDescriptorResult =
   | { type: "parsed"; descriptor: ImportableProviderSession | null }
   | { type: "unreadable"; error: Error };
 
+type SharedClaudeRuntime = Awaited<ReturnType<ClaudeSessionSharing["inspect"]>> & {
+  sharing: ClaudeSessionSharing;
+  promptIds?: Map<string, string>;
+};
+
+interface SharedRewindSource {
+  sessionId: string;
+  promptIds?: Map<string, string>;
+}
+
 interface ClaudeAgentSessionOptions {
+  shared?: SharedClaudeRuntime;
   defaults?: { agents?: Record<string, AgentDefinition> };
   runtimeSettings?: ProviderRuntimeSettings;
   handle?: AgentPersistenceHandle;
@@ -1884,11 +1904,32 @@ export class ClaudeAgentClient implements AgentClient {
       provider: "claude",
       cwd: merged.cwd,
     };
+    const scope = handle.metadata?.claudeSessionScope;
+    const rewind = sharedClaudeRewind(handle.sessionId, handle.metadata?.claudeRewind);
+    const sharing = claudeSessionSharing(
+      this.buildProviderEnv(launchContext?.env),
+      this.resolveBinary,
+    );
+    const shared =
+      typeof scope === "string"
+        ? {
+            sharing,
+            promptIds: rewind && new Map(Object.entries(rewind.promptIds)),
+            ...(await sharing.inspect({
+              sessionId: handle.sessionId,
+              cwd: merged.cwd,
+              scope,
+              fresh: rewind?.fresh,
+              environmentId: rewind?.environmentId,
+            })),
+          }
+        : undefined;
     const claudeConfig = this.assertConfig(mergedConfig);
     const session = new ClaudeAgentSession(claudeConfig, {
       defaults: this.defaults,
       runtimeSettings: this.runtimeSettings,
       handle,
+      shared,
       agentId: launchContext?.agentId,
       launchEnv: launchContext?.env,
       wrap: launchContext?.wrap,
@@ -1901,6 +1942,7 @@ export class ClaudeAgentClient implements AgentClient {
     });
     try {
       await session.ensureHistoryReady();
+      if (shared) await verifyClaudeSnapshot(shared);
       return session;
     } catch (error) {
       await session.close();
@@ -2013,6 +2055,31 @@ export class ClaudeAgentClient implements AgentClient {
     }
   }
 
+  get claudeSharing(): ClaudeSessionSharing {
+    return claudeSessionSharing(this.buildProviderEnv(), this.resolveBinary);
+  }
+
+  async validateClaudeSelection(sessionId: string, cwd: string) {
+    const env = this.buildProviderEnv();
+    const catalog = await readDesktopSessions(env);
+    const entry = catalog.lookup(sessionId);
+    if (!entry) throw new Error("This Claude session is unavailable in the active profile.");
+    const file = await claudeTranscriptPath({ cwd, sessionId, configDir: claudeConfigDir(env) });
+    const info = await fsPromises.stat(file);
+    const result = await this.readImportDescriptor(
+      { path: file, mtime: info.mtime, cacheKey: claudeSessionCacheKey(file, info) },
+      AbortSignal.timeout(30000),
+    );
+    const descriptor = result.type === "parsed" ? result.descriptor : null;
+    if (
+      !descriptor ||
+      descriptor.providerHandleId !== sessionId ||
+      !createRealpathAwarePathMatcher(cwd)(entry.record?.cwd ?? descriptor.cwd)
+    )
+      throw new Error("The selected session does not belong to this Claude project.");
+    return { scope: catalog.scope, model: entry.model, effort: entry.effort };
+  }
+
   async listImportableSessions(
     options?: ListImportableSessionsOptions,
   ): Promise<ImportableProviderSession[]> {
@@ -2021,6 +2088,9 @@ export class ClaudeAgentClient implements AgentClient {
     const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
     signal.throwIfAborted();
     const configDir = claudeConfigDir(this.buildProviderEnv());
+    const catalog = options?.sharedClaude
+      ? await readDesktopSessions(this.buildProviderEnv())
+      : null;
     const sessionsRoot = options?.cwd
       ? claudeProjectDirSync(options.cwd, { configDir })
       : path.join(configDir, "projects");
@@ -2031,6 +2101,9 @@ export class ClaudeAgentClient implements AgentClient {
     const scanLimit = Math.min(options?.scanLimit ?? limit * 3, 500);
     const candidates = await collectRecentClaudeSessions(sessionsRoot, scanLimit, {
       rootIsProjectDir: Boolean(options?.cwd),
+      include: catalog
+        ? (file) => Boolean(catalog.lookup(path.basename(file, ".jsonl")))
+        : undefined,
       logger: this.logger,
     });
     const results = await this.scheduleImportDescriptors(candidates, signal);
@@ -2046,6 +2119,20 @@ export class ClaudeAgentClient implements AgentClient {
     return parsed
       .map((result) => result.descriptor)
       .filter((session): session is ImportableProviderSession => session !== null)
+      .flatMap((session) => {
+        if (!catalog) return [session];
+        const match = catalog.lookup(session.providerHandleId);
+        return match
+          ? [
+              {
+                ...session,
+                cwd: match.record?.cwd ?? session.cwd,
+                environmentName: match.environmentName,
+                forkedFrom: match.forkedFrom,
+              },
+            ]
+          : [];
+      })
       .slice(0, limit)
       .map((session) => structuredClone(session));
   }
@@ -2088,6 +2175,9 @@ export class ClaudeAgentClient implements AgentClient {
     // survives the import. Only an explicit rename counts: agents are named
     // after their first prompt line since #1563, so adopting the generated
     // `ai-title` here would put that LLM summary back.
+    const binding = input.sharedClaude
+      ? await this.validateClaudeSelection(input.providerHandleId, input.cwd)
+      : undefined;
     const renamedTitle = await readClaudeRenamedSessionTitle({
       cwd: input.cwd,
       sessionId: input.providerHandleId,
@@ -2098,7 +2188,21 @@ export class ClaudeAgentClient implements AgentClient {
       request: input,
       context,
       resumeSession: this.resumeSession.bind(this),
-      ...(renamedTitle ? { config: { title: renamedTitle } } : {}),
+      config: {
+        ...(renamedTitle ? { title: renamedTitle } : {}),
+        ...(binding?.model ? { model: binding.model } : {}),
+        ...(binding?.effort ? { thinkingOptionId: binding.effort } : {}),
+      },
+      ...(binding
+        ? {
+            persistence: {
+              provider: "claude",
+              sessionId: input.providerHandleId,
+              nativeHandle: input.providerHandleId,
+              metadata: { cwd: input.cwd, claudeSessionScope: binding.scope },
+            },
+          }
+        : {}),
     });
   }
 
@@ -2599,6 +2703,15 @@ class ClaudeContextUsageState {
 }
 
 class ClaudeAgentSession implements AgentSession {
+  private shared?: SharedClaudeRuntime;
+  private canceledUserMessageId: string | null = null;
+  claudeRuntime() {
+    return {
+      pid: this.childProcess?.pid,
+      tail: this.shared?.tail,
+      childRevision: this.shared?.childRevision,
+    };
+  }
   readonly provider = "claude" as const;
   readonly capabilities = CLAUDE_CAPABILITIES;
 
@@ -2744,6 +2857,7 @@ class ClaudeAgentSession implements AgentSession {
 
   constructor(config: ClaudeAgentConfig, options: ClaudeAgentSessionOptions) {
     this.config = config;
+    this.shared = options.shared;
     assertClaudeThinkingOptionSupported(config.model, config.thinkingOptionId);
     this.launchEnv = options.launchEnv;
     this.wrap = options.wrap;
@@ -2770,6 +2884,8 @@ class ClaudeAgentSession implements AgentSession {
       this.claudeSessionId = handle.sessionId;
       this.persistence = handle;
       this.historySessionId = handle.sessionId;
+      if (this.shared && this.shared.tail === undefined)
+        this.pendingFreshSessionId = handle.sessionId;
     } else {
       this.claudeSessionId = null;
       this.persistence = null;
@@ -2864,11 +2980,40 @@ class ClaudeAgentSession implements AgentSession {
     return result;
   }
 
+  private async checkSharedSession() {
+    if (this.shared && this.claudeSessionId) {
+      const current = await this.shared.sharing.inspect({
+        sessionId: this.claudeSessionId,
+        cwd: this.config.cwd,
+        scope: this.shared.scope,
+        environmentId: this.shared.environmentId,
+        fresh: this.pendingFreshSessionId === this.claudeSessionId,
+        ownPid: this.childProcess?.pid,
+      });
+      const ownCancellation =
+        this.canceledUserMessageId !== null &&
+        current.canceledUserMessageId === this.canceledUserMessageId;
+      if (
+        this.closed ||
+        (!ownCancellation && current.tail !== this.shared.tail) ||
+        current.file !== this.shared.file ||
+        JSON.stringify(current.additionalDirectories) !==
+          JSON.stringify(this.shared.additionalDirectories)
+      )
+        throw new Error(
+          "Claude history or environment changed. Continue in Paseo to refresh before sending.",
+        );
+      this.shared.tail = current.tail;
+      this.canceledUserMessageId = null;
+    }
+  }
+
   async startTurn(
     prompt: AgentPromptInput,
     options?: AgentRunOptions,
   ): Promise<{ turnId: string }> {
     await this.ensureHistoryReady();
+    if (this.shared) await this.checkSharedSession();
     if (this.closed) {
       throw new Error("Claude session is closed");
     }
@@ -2910,6 +3055,7 @@ class ClaudeAgentSession implements AgentSession {
         return;
       }
       cancelIssued = true;
+      if (this.shared) this.canceledUserMessageId = sdkUserMessageId;
       if (this.cancelCurrentTurn === requestCancel) {
         this.cancelCurrentTurn = null;
       }
@@ -3471,7 +3617,20 @@ class ClaudeAgentSession implements AgentSession {
       provider: "claude",
       sessionId: this.claudeSessionId,
       nativeHandle: this.claudeSessionId,
-      metadata: { ...persistedConfig },
+      metadata: {
+        ...persistedConfig,
+        ...(this.shared ? { claudeSessionScope: this.shared.scope } : {}),
+        ...(this.shared?.promptIds
+          ? {
+              claudeRewind: {
+                sessionId: this.claudeSessionId,
+                fresh: this.pendingFreshSessionId === this.claudeSessionId,
+                environmentId: this.shared.environmentId,
+                promptIds: Object.fromEntries(this.shared.promptIds),
+              },
+            }
+          : {}),
+      },
     };
     return this.persistence;
   }
@@ -3608,13 +3767,14 @@ class ClaudeAgentSession implements AgentSession {
     let target: ClaudeConversationRewindTarget;
     try {
       await this.ensureHistoryReady();
+      if (this.shared) await this.checkSharedSession();
       target = await this.resolveConversationRewindTarget(input.messageId);
+      if (target.kind === "fresh-session") {
+        await this.startFreshConversationSession();
+        return { kind: "after", retainedMessageId: null };
+      }
     } catch (error) {
       throw RewindNotAppliedError.from(error);
-    }
-    if (target.kind === "fresh-session") {
-      this.startFreshConversationSession();
-      return { kind: "after", retainedMessageId: null };
     }
     // A fork leaves the original session as it was; the rewind happened once this session
     // continues the fork instead.
@@ -3823,11 +3983,31 @@ class ClaudeAgentSession implements AgentSession {
     return candidates;
   }
 
+  private async rebindSharedConversation(sessionId: string, fresh: boolean) {
+    if (!this.shared) return;
+    const { sharing, scope, environmentId } = this.shared;
+    const snapshot = await sharing.inspect({
+      sessionId,
+      cwd: this.config.cwd,
+      scope,
+      environmentId,
+      fresh,
+    });
+    if (fresh && snapshot.tail !== undefined) throw new Error("Claude session already exists.");
+    this.shared = { sharing, ...snapshot, promptIds: new Map() };
+    this.canceledUserMessageId = null;
+  }
+
   private rebindConversationSession(sessionId: string): Promise<void> {
     const previousReady = this.ensureHistoryReady();
     const rebind = (async () => {
       await previousReady;
       await this.retireQuery();
+      const source =
+        this.shared && this.claudeSessionId
+          ? { sessionId: this.claudeSessionId, promptIds: this.shared.promptIds }
+          : undefined;
+      if (this.shared) await this.rebindSharedConversation(sessionId, false);
       if (this.closed) return;
       const oldSessionId = this.claudeSessionId;
       this.claudeSessionId = sessionId;
@@ -3843,7 +4023,7 @@ class ClaudeAgentSession implements AgentSession {
       this.rewindTurnAnchors.length = 0;
       this.taskState.reset();
       this.historySessionId = sessionId;
-      await this.loadPersistedHistory(sessionId);
+      await this.loadPersistedHistory(sessionId, source);
       if (this.closed) return;
       if (oldSessionId && oldSessionId !== sessionId) {
         this.dispatchEvents([
@@ -3876,10 +4056,14 @@ class ClaudeAgentSession implements AgentSession {
     return rebind;
   }
 
-  private startFreshConversationSession(): void {
+  private async startFreshConversationSession(): Promise<void> {
+    const sessionId = randomUUID();
+    if (this.shared) {
+      await this.retireQuery();
+      await this.rebindSharedConversation(sessionId, true);
+    }
     this.historySessionId = null;
     this.historyReady = Promise.resolve();
-    const sessionId = randomUUID();
     this.claudeSessionId = sessionId;
     this.pendingFreshSessionId = sessionId;
     this.persistence = null;
@@ -3959,6 +4143,7 @@ class ClaudeAgentSession implements AgentSession {
       return;
     }
     if (message.type === "assistant") {
+      if (this.shared) this.shared.tail = messageId;
       this.rememberRewindAssistantAnchor(messageId);
       return;
     }
@@ -3972,7 +4157,36 @@ class ClaudeAgentSession implements AgentSession {
     }
   }
 
+  // SDK forks regenerate UUIDs. Only a fork we just created may link copied
+  // prompts to the IDs already acknowledged in Paseo's timeline.
+  private rememberForkedPrompt(entry: ClaudeHistoryEntry, source: SharedRewindSource) {
+    if (
+      entry.type !== "user" ||
+      typeof entry.uuid !== "string" ||
+      entry.isSidechain ||
+      isToolResultUserEntry(entry)
+    )
+      return;
+    const origin = toObjectRecord(entry.forkedFrom);
+    if (origin?.sessionId !== source.sessionId || typeof origin.messageUuid !== "string") return;
+    this.shared?.promptIds?.set(
+      entry.uuid,
+      source.promptIds?.get(origin.messageUuid) ?? origin.messageUuid,
+    );
+  }
+
+  private restoreForkedPromptId(item: AgentTimelineItem): AgentTimelineItem {
+    if (item.type !== "user_message" || !item.messageId) return item;
+    const original = this.shared?.promptIds?.get(item.messageId);
+    return original ? { ...item, messageId: original } : item;
+  }
+
   private resolveClaudeMessageId(messageId: string): string {
+    if (this.shared?.promptIds) {
+      for (const [nativeId, originalId] of this.shared.promptIds) {
+        if (originalId === messageId) return nativeId;
+      }
+    }
     return messageId;
   }
 
@@ -4012,7 +4226,11 @@ class ClaudeAgentSession implements AgentSession {
           cut:
             previous === index - 1
               ? { kind: "at_target" }
-              : { kind: "after", retainedMessageId: anchor.userMessageId },
+              : {
+                  kind: "after",
+                  retainedMessageId:
+                    this.shared?.promptIds?.get(anchor.userMessageId) ?? anchor.userMessageId,
+                },
         };
       }
     }
@@ -4274,6 +4492,10 @@ class ClaudeAgentSession implements AgentSession {
     });
   }
 
+  private sharedDirectoryOptions(): Pick<ClaudeOptions, "additionalDirectories"> {
+    return this.shared ? { additionalDirectories: this.shared.additionalDirectories } : {};
+  }
+
   private async buildOptions(permissionMode: PermissionMode): Promise<ClaudeOptions> {
     const { thinking, effort } = this.resolveThinkingConfig();
     const appendedSystemPrompt = this.buildAppendedSystemPrompt();
@@ -4306,6 +4528,7 @@ class ClaudeAgentSession implements AgentSession {
 
     const base: ClaudeOptions = {
       cwd: this.config.cwd,
+      ...this.sharedDirectoryOptions(),
       includePartialMessages: true,
       permissionMode,
       // Dynamic mode switching can recreate the underlying Claude query. Keep the
@@ -5867,6 +6090,7 @@ class ClaudeAgentSession implements AgentSession {
       return { threadStartedSessionId: sessionId, notice: null };
     }
     if (this.claudeSessionId === sessionId) {
+      if (this.pendingFreshSessionId) this.persistence = null;
       this.pendingFreshSessionId = null;
       return { threadStartedSessionId: null, notice: null };
     }
@@ -6261,7 +6485,10 @@ class ClaudeAgentSession implements AgentSession {
     return this.historyReady;
   }
 
-  private async loadPersistedHistory(sessionId: string): Promise<void> {
+  private async loadPersistedHistory(
+    sessionId: string,
+    source?: SharedRewindSource,
+  ): Promise<void> {
     let historyPath: string | null = null;
     this.replayingHistory = true;
     try {
@@ -6282,6 +6509,7 @@ class ClaudeAgentSession implements AgentSession {
           history.parentEntries,
           replay,
           providerSubagentEvents,
+          source,
         );
         if (providerSubagentEvents.length > 0) {
           this.persistedProviderSubagentEvents = [
@@ -6328,9 +6556,11 @@ class ClaudeAgentSession implements AgentSession {
     entries: Iterable<ClaudeHistoryEntry> | AsyncIterable<ClaudeHistoryEntry>,
     replay: ClaudeReplayOwnership,
     providerSubagentEvents: Extract<AgentStreamEvent, { type: "provider_subagent" }>[],
+    source?: SharedRewindSource,
   ): Promise<PersistedTimelineEntry[]> {
     const timeline: PersistedTimelineEntry[] = [];
     for await (const entry of entries) {
+      if (source) this.rememberForkedPrompt(entry, source);
       await this.ingestPersistedHistoryEntry(entry, timeline, replay, providerSubagentEvents);
     }
     return timeline;
@@ -6455,7 +6685,7 @@ class ClaudeAgentSession implements AgentSession {
     if (items.length > 0) {
       for (const item of items) {
         timeline.push({
-          item,
+          item: this.restoreForkedPromptId(item),
           timestamp: historyTimestamp ?? undefined,
         });
       }
@@ -7735,6 +7965,7 @@ async function pathExists(target: string): Promise<boolean> {
 }
 
 interface ClaudeSessionDiscoveryOptions {
+  include?: (file: string) => boolean;
   rootIsProjectDir: boolean;
   logger: Logger;
 }
@@ -7761,41 +7992,48 @@ async function collectRecentClaudeSessions(
     if (!isMissingClaudeImportFile(error)) throw error;
     return [];
   }
+  const slot = pLimit(12);
   const fileEntries = options.rootIsProjectDir
     ? rootEntries.filter((file) => file.endsWith(".jsonl")).map((file) => path.join(root, file))
     : (
         await Promise.all(
-          rootEntries.map(async (dirName) => {
-            const projectPath = path.join(root, dirName);
-            try {
-              const stats = await fsPromises.stat(projectPath);
-              if (!stats.isDirectory()) return [] as string[];
-              const files = await fsPromises.readdir(projectPath);
-              return files
-                .filter((file) => file.endsWith(".jsonl"))
-                .map((file) => path.join(projectPath, file));
-            } catch (error) {
-              recordDiscoveryFailure(error, projectPath);
-              return [] as string[];
-            }
-          }),
+          rootEntries.map((dirName) =>
+            slot(async () => {
+              const projectPath = path.join(root, dirName);
+              try {
+                const stats = await fsPromises.stat(projectPath);
+                if (!stats.isDirectory()) return [] as string[];
+                const files = await fsPromises.readdir(projectPath);
+                return files
+                  .filter((file) => file.endsWith(".jsonl"))
+                  .map((file) => path.join(projectPath, file));
+              } catch (error) {
+                recordDiscoveryFailure(error, projectPath);
+                return [] as string[];
+              }
+            }),
+          ),
         )
       ).flat();
   const statResults = await Promise.all(
-    fileEntries.map(async (fullPath) => {
-      try {
-        const fileStats = await fsPromises.stat(fullPath);
-        if (!fileStats.isFile()) return null;
-        return {
-          path: fullPath,
-          mtime: fileStats.mtime,
-          cacheKey: claudeSessionCacheKey(fullPath, fileStats),
-        };
-      } catch (error) {
-        recordDiscoveryFailure(error, fullPath);
-        return null;
-      }
-    }),
+    fileEntries
+      .filter((file) => !options.include || options.include(file))
+      .map((fullPath) =>
+        slot(async () => {
+          try {
+            const fileStats = await fsPromises.stat(fullPath);
+            if (!fileStats.isFile()) return null;
+            return {
+              path: fullPath,
+              mtime: fileStats.mtime,
+              cacheKey: claudeSessionCacheKey(fullPath, fileStats),
+            };
+          } catch (error) {
+            recordDiscoveryFailure(error, fullPath);
+            return null;
+          }
+        }),
+      ),
   );
   const candidates: ClaudeSessionCandidate[] = statResults.filter(
     (entry): entry is ClaudeSessionCandidate => entry !== null,
@@ -7806,7 +8044,17 @@ async function collectRecentClaudeSessions(
       `Cannot discover Claude sessions: access was denied to ${permissionErrors.length} paths and no transcripts could be discovered. ${permissionErrors[0]!.message}`,
     );
   }
-  return candidates.sort((a, b) => b.mtime.getTime() - a.mtime.getTime()).slice(0, limit);
+  const sorted = candidates.sort((a, b) => b.mtime.getTime() - a.mtime.getTime());
+  if (!options.include) return sorted.slice(0, limit);
+  const seen = new Set<string>();
+  return sorted
+    .filter((candidate) => {
+      const id = path.basename(candidate.path);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    })
+    .slice(0, limit);
 }
 
 const CLAUDE_SESSION_UUID_PATTERN =

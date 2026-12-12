@@ -30,6 +30,7 @@ import {
   validateDraftSubmission,
 } from "@/composer/draft/workspace-tab-core";
 import { DRAFT_CAPABILITIES } from "@/composer/draft/timeline";
+import { RecentClaudeSessions } from "@/components/claude-sessions";
 import type { AgentSnapshotPayload } from "@getpaseo/protocol/messages";
 import type { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import type { AttachmentMetadata, WorkspaceComposerAttachment } from "@/attachments/types";
@@ -564,6 +565,15 @@ export function WorkspaceDraftComposer({
   );
   return (
     <View style={animatedStaticStyles.inputAreaWrapper} onLayout={onInputAreaLayout}>
+      {!isSubmitting && !isComposerFullscreen && (
+        <RecentClaudeSessions
+          hidden={!isPaneFocused}
+          serverId={serverId}
+          workspaceId={workspaceId}
+          cwd={workspaceDirectory}
+          onCreated={onCreated}
+        />
+      )}
       {importPillPress && !isComposerFullscreen ? (
         <View
           style={[

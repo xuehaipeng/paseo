@@ -468,6 +468,7 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
     forceInterrupt: inner.forceInterrupt?.bind(inner),
     stopBackgroundWork: inner.stopBackgroundWork?.bind(inner),
     close: () => inner.close(),
+    claudeRuntime: inner.claudeRuntime?.bind(inner),
     canStopRuntime: inner.canStopRuntime?.bind(inner),
     hasPendingWakeup: inner.hasPendingWakeup?.bind(inner),
     listCommands: inner.listCommands?.bind(inner),
@@ -483,6 +484,8 @@ export function wrapSessionProvider(provider: AgentProvider, inner: AgentSession
 
 function bindClientDirectMethods(inner: AgentClient) {
   return {
+    claudeSharing: inner.claudeSharing,
+    validateClaudeSelection: inner.validateClaudeSelection?.bind(inner),
     shutdown: inner.shutdown?.bind(inner),
     resolveCreateConfig: inner.resolveCreateConfig?.bind(inner),
     resolveConfiguredModel: inner.resolveConfiguredModel?.bind(inner),

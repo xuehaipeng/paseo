@@ -481,6 +481,14 @@ export const zhCN: TranslationResources = {
       completed: "上下文已压缩",
     },
   },
+  claudeSessions: {
+    recent: "最近的 Claude Code 会话",
+    fork: "派生自 {{id}}",
+    empty: "没有匹配的会话",
+    desktop: "在 Claude 桌面端继续",
+    terminal: "在终端继续",
+    paseo: "在 Paseo 中继续",
+  },
   importSession: {
     chooseHostTitle: en.importSession.chooseHostTitle,
     title: "导入会话",

@@ -481,6 +481,14 @@ export const ar: TranslationResources = {
       completed: "تم ضغط السياق",
     },
   },
+  claudeSessions: {
+    recent: "جلسات Claude Code الأخيرة",
+    fork: "متفرعة من {{id}}",
+    empty: "لا توجد جلسات مطابقة",
+    desktop: "المتابعة في Claude Desktop",
+    terminal: "المتابعة في الطرفية",
+    paseo: "المتابعة في Paseo",
+  },
   importSession: {
     chooseHostTitle: en.importSession.chooseHostTitle,
     title: "جلسة الاستيراد",

@@ -39,12 +39,19 @@ deleting the agent, or a provider removing one of its own children, deletes hist
 
 - **Rewind** retires a range of rows. They leave the conversation and stay stored, in the same
   epoch. See [Rewind retires rows](#rewind-retires-rows).
-- **Provider history** is imported only into an agent that has no history. After that, resume
-  does not read it. Reload agent and Unarchive require the provider history to start with the
-  same prompt IDs and text in order. They then append whole new turns, starting at the next
-  prompt. Existing replies, including partial replies, stay as recorded. If the prompts differ,
-  for example because the provider stored expanded attachment text, the chat stays unchanged and
-  Paseo reports a mismatch. A provider child Paseo already holds, listed or retired, is never imported again.
+- **Provider history** seeds an empty timeline. Reload agent, Unarchive and shared Claude
+  sessions can append complete turns when the provider history starts with the same prompt
+  IDs and text in order. Existing replies stay as recorded. If prompts differ, for example
+  because the provider stored expanded attachment text, keep the chat and report a mismatch.
+- **Shared Claude sessions** follow the active transcript branch. An idle Claude process can
+  append a sibling turn after another process continues the same UUID. File order alone would
+  show both branches. Check the native reply and child files across replay. Reconcile Claude
+  children independently because SendMessage can continue a child without a new parent prompt.
+  Skip retired children. Other providers retain their existing child histories.
+- **Claude handoff** stores the release in Paseo before opening Desktop or offering a CLI
+  command. Keep stored history readable while released. Only an explicit return can clear
+  the release after checking the active profile, other writers and the transcript. A failed
+  Desktop launch leaves that same return path available.
 - **Archive and reload** keep the history and the provider children. An archived chat reads them
   without its provider. Opening a stored agent that has no provider session to resume starts its
   first session on the same history.

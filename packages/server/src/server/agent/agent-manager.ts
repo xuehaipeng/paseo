@@ -9,6 +9,7 @@ import type { AgentToolResult } from "@getpaseo/plugin/server";
 import type { RuntimeCleanupCandidate } from "./idle-runtime-cleanup/index.js";
 import { AgentNotFoundError, ensureAgentLoaded } from "./agent-loading.js";
 import { AgentTurnBusyError, AgentTurnChangedError } from "./agent-prompt.js";
+import { sharedClaudeRewind } from "./providers/claude/shared-sessions.js";
 import { TimelineProjection } from "./timeline-projection.js";
 import { lastAssistantMessageText } from "./assistant-message.js";
 import type { PluginLifecycle } from "../plugins/lifecycle/index.js";
@@ -1350,6 +1351,8 @@ export class AgentManager {
     AgentSession,
     { readonly openedAt: number }
   >();
+  private readonly transferringClaude = new Set<string>();
+  private releaseClaudeRuntime?: (agentId: string, sessionId: string) => Promise<boolean>;
   private readonly collectingRuntimes = new Set<string>();
   private readonly activeProviderSwitches = new Map<
     string,
@@ -1957,6 +1960,7 @@ export class AgentManager {
               limit: options?.limit,
               query: options?.query,
               scanLimit: options?.scanLimit,
+              ...(options?.sharedClaude ? { sharedClaude: true } : {}),
               cwd: options?.cwd,
             }),
             IMPORTABLE_SESSION_LIST_TIMEOUT_MS,
@@ -2560,6 +2564,34 @@ export class AgentManager {
     );
   }
 
+  private resolveClaudeOwnership(
+    resolvedAgentId: string,
+    handle: AgentPersistenceHandle,
+    record: StoredAgentRecord | null,
+  ) {
+    if (
+      this.transferringClaude.has(resolvedAgentId) ||
+      record?.persistence?.metadata?.claudeReleased === true
+    )
+      throw new Error(
+        "This conversation was handed to Claude. Choose Continue in Paseo before sending.",
+      );
+    if (
+      record?.persistence?.sessionId === handle.sessionId &&
+      record.persistence.metadata?.claudeSessionScope
+    ) {
+      handle = {
+        ...handle,
+        metadata: {
+          ...handle.metadata,
+          claudeSessionScope: record.persistence.metadata.claudeSessionScope,
+          claudeRewind: record.persistence.metadata.claudeRewind,
+        },
+      };
+    }
+    return handle;
+  }
+
   private async resumeAgentSession(
     handle: AgentPersistenceHandle,
     overrides?: Partial<AgentSessionConfig>,
@@ -2583,6 +2615,7 @@ export class AgentManager {
     // settled before the config is prepared, because a history load reads an archived
     // agent whose working directory may be gone.
     const record = this.registry ? await this.registry.get(resolvedAgentId) : null;
+    handle = this.resolveClaudeOwnership(resolvedAgentId, handle, record);
     const purpose = await resolveResumePurpose(record, resumeOptions?.purpose, mergedConfig.cwd);
     const currentResumeOptions = { purpose } satisfies AgentResumeSessionOptions;
 
@@ -2624,6 +2657,7 @@ export class AgentManager {
       launchContext,
       currentResumeOptions,
     );
+    await this.refreshSharedClaudeHistory(handle, session, resolvedAgentId);
     if (purpose === "history") this.historySessions.add(session);
     await this.requireExternalMcpSupport(session, providerLaunchConfig, launchContext);
     const registered = await this.registerSession(session, storedConfig, resolvedAgentId, {
@@ -2653,7 +2687,183 @@ export class AgentManager {
     return await this.settleStoredRewind(registered);
   }
 
+  private async refreshSharedClaudeHistory(
+    handle: AgentPersistenceHandle,
+    session: AgentSession,
+    resolvedAgentId: string,
+  ) {
+    if (
+      handle.provider === "claude" &&
+      handle.metadata?.claudeSessionScope &&
+      (await this.hasStoredHistory(resolvedAgentId))
+    ) {
+      try {
+        if (await this.reconcileClaudeReplay(resolvedAgentId, session)) {
+          throw new Error("Claude added new messages. Review them in Paseo before sending again.");
+        }
+      } catch (error) {
+        await this.closeUnregisteredSession(session);
+        throw error;
+      }
+    }
+  }
+
+  async validateClaudeSelection(id: string, cwd: string) {
+    const client = this.requireClient("claude");
+    if (!client.validateClaudeSelection) throw new Error("Claude sharing is unavailable.");
+    await client.validateClaudeSelection(id, cwd);
+  }
+
+  setClaudeRuntimeRelease(release: (agentId: string, sessionId: string) => Promise<boolean>) {
+    this.releaseClaudeRuntime = release;
+  }
+
+  private async reconcileClaudeReplay(agentId: string, session: AgentSession) {
+    const history = await this.readProviderHistory(session.streamHistory());
+    const result = await this.timeline.reconcileProviderHistory({ agentId }, history.entries, {
+      publish: (commits) => {
+        for (const commit of commits)
+          this.publishTimelineEvent(agentId, historyEvent("claude", commit), commit);
+      },
+    });
+    if (result.kind !== "appended" && result.kind !== "unchanged")
+      throw new Error(
+        "Claude history changed branches or is incomplete. Review it in Claude before continuing.",
+      );
+    await this.applyProviderSubagentHistory(agentId, history.subagents, { dispatch: true });
+    return result.kind === "appended";
+  }
+
+  private async resolveClaudeTransfer(
+    registry: AgentStorage,
+    agentId: string,
+    sessionId: string,
+    sync: boolean,
+  ) {
+    const record = await registry.get(agentId);
+    if (
+      !record ||
+      record.provider !== "claude" ||
+      record.persistence?.sessionId !== sessionId ||
+      record.internal ||
+      record.background ||
+      record.archivedAt
+    )
+      throw new Error("The Claude conversation is unavailable.");
+    const { cwd, persistence } = record;
+    const { claudeSessionScope: scope, claudeReleased, claudeRewind } = persistence.metadata ?? {};
+    const released = claudeReleased === true;
+    const live = this.agents.get(agentId);
+    const occupied = live && !this.runtimeHasNoPendingWork(live);
+    if (sync && (released || !scope || occupied)) return { skip: released } as const;
+    if (occupied || (live && live.persistence?.sessionId !== sessionId))
+      throw new Error("Finish the current work before switching apps.");
+    const runtime = live?.session.claudeRuntime?.();
+    return {
+      cwd,
+      scope,
+      claudeRewind: sharedClaudeRewind(sessionId, claudeRewind),
+      runtime,
+      released,
+      skip: undefined,
+    };
+  }
+
+  async transferClaudeSession({
+    agentId,
+    sessionId,
+    target,
+  }: {
+    agentId: string;
+    sessionId: string;
+    target: "sync" | "paseo" | "desktop" | "terminal";
+  }) {
+    const registry = this.registry;
+    if (!registry || !this.releaseClaudeRuntime)
+      throw new Error("Claude handoff is unavailable on this host.");
+    if (this.transferringClaude.has(agentId))
+      throw new Error("A Claude session transfer is already in progress.");
+    this.transferringClaude.add(agentId);
+    try {
+      const transfer = await this.resolveClaudeTransfer(
+        registry,
+        agentId,
+        sessionId,
+        target === "sync",
+      );
+      if (transfer.skip !== undefined) return transfer.skip;
+      const { cwd, scope, runtime, claudeRewind } = transfer;
+      const client = this.requireClient("claude");
+      const sharing = client.claudeSharing;
+      if (!sharing) throw new Error("Claude handoff is unavailable.");
+      const { fresh, environmentId } = claudeRewind ?? {};
+      const current = await sharing.inspect({
+        sessionId,
+        cwd,
+        scope,
+        fresh,
+        environmentId,
+        ownPid: runtime?.pid,
+      });
+      const outgoing = target === "terminal" || target === "desktop";
+      if (current.tail === undefined) {
+        if (outgoing)
+          throw new Error(
+            "Send a message in Paseo before switching this new conversation to Claude.",
+          );
+        return false;
+      }
+      if (
+        target === "sync" &&
+        runtime?.tail === current.tail &&
+        runtime.childRevision === current.childRevision
+      )
+        return false;
+      // A queued message may have arrived during a durable release. Only an
+      // explicit return can reclaim that dormant session and unblock delivery.
+      const reclaim = target === "paseo" && transfer.released && !this.agents.has(agentId);
+      if (!reclaim && !(await this.releaseClaudeRuntime(agentId, sessionId)))
+        throw new Error(
+          "Finish pending messages, approvals and child tasks before switching apps.",
+        );
+      await this.runLifecycleMutation(agentId, async () => {
+        const latest = await registry.get(agentId);
+        if (
+          this.agents.has(agentId) ||
+          latest?.persistence?.sessionId !== sessionId ||
+          latest.archivedAt
+        )
+          throw new Error("The conversation changed during handoff. Try again.");
+        if (!outgoing) {
+          const session = await client.resumeSession(
+            {
+              provider: "claude",
+              sessionId,
+              metadata: {
+                cwd,
+                claudeSessionScope: current.scope,
+                claudeRewind,
+              },
+            },
+            { cwd },
+          );
+          try {
+            await this.reconcileClaudeReplay(agentId, session);
+          } finally {
+            await session.close();
+          }
+        }
+        await registry.setClaudeOwnership(agentId, sessionId, current.scope, outgoing);
+      });
+      if (target === "desktop") await sharing.openDesktop(sessionId, cwd);
+      return outgoing;
+    } finally {
+      this.transferringClaude.delete(agentId);
+    }
+  }
+
   importProviderSession(input: {
+    sharedClaude?: boolean;
     provider: AgentProvider;
     providerHandleId: string;
     cwd: string;
@@ -2668,6 +2878,7 @@ export class AgentManager {
 
   private async importAgentSession(
     input: {
+      sharedClaude?: boolean;
       provider: AgentProvider;
       providerHandleId: string;
       cwd: string;
@@ -2713,6 +2924,7 @@ export class AgentManager {
     const imported = await client.importSession(
       {
         providerHandleId: input.providerHandleId,
+        ...(input.sharedClaude ? { sharedClaude: true } : {}),
         cwd: input.cwd,
       },
       { config: providerLaunchConfig, storedConfig, launchContext },
@@ -3542,6 +3754,8 @@ export class AgentManager {
         return result;
       }
       if (result.kind === "unchanged") {
+        if (agent.provider === "claude")
+          await this.applyProviderSubagentHistory(agentId, history.subagents, { dispatch: true });
         if (history.sessionMetrics !== undefined) {
           agent.sessionMetrics = history.sessionMetrics;
           this.emitState(agent);
@@ -5229,6 +5443,8 @@ export class AgentManager {
     options?: AgentPromptSubmissionOptions,
     promptStart?: ForegroundPromptStart,
   ): AsyncGenerator<AgentStreamEvent> {
+    if (this.transferringClaude.has(agentId))
+      throw new Error("A Claude session transfer is in progress.");
     if (this.collectingRuntimes.has(agentId) || (!this.agents.has(agentId) && this.registry))
       return this.streamAfterRuntimeCollection(agentId, prompt, options, promptStart);
     const existingAgent = this.requireSessionAgent(agentId);

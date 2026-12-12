@@ -1687,6 +1687,7 @@ async function assemblePaseoDaemon({
     logger,
   });
 
+  agentManager.setClaudeRuntimeRelease(idleRuntimeCleanup.release);
   const unsubscribeIdleRuntimeCleanup = connectIdleRuntimeCleanupConfig(
     daemonConfigStore,
     idleRuntimeCleanup,

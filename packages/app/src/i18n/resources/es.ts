@@ -486,6 +486,14 @@ export const es: TranslationResources = {
       completed: "Contexto compactado",
     },
   },
+  claudeSessions: {
+    recent: "Sesiones recientes de Claude Code",
+    fork: "Rama de {{id}}",
+    empty: "No hay sesiones coincidentes",
+    desktop: "Continuar en Claude Desktop",
+    terminal: "Continuar en la terminal",
+    paseo: "Continuar en Paseo",
+  },
   importSession: {
     chooseHostTitle: en.importSession.chooseHostTitle,
     title: "Importar sesión",

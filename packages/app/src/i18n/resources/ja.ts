@@ -486,6 +486,14 @@ export const ja: TranslationResources = {
       completed: "コンテキストを圧縮しました",
     },
   },
+  claudeSessions: {
+    recent: "最近の Claude Code セッション",
+    fork: "{{id}} から分岐",
+    empty: "一致するセッションはありません",
+    desktop: "Claude Desktop で続ける",
+    terminal: "ターミナルで続ける",
+    paseo: "Paseo で続ける",
+  },
   importSession: {
     chooseHostTitle: en.importSession.chooseHostTitle,
     title: "セッションをインポート",

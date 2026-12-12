@@ -128,6 +128,7 @@ import {
 } from "./new-workspace/existing-worktrees";
 import { useNewWorkspaceForm } from "./new-workspace/form";
 import { ImportSessionButton } from "./new-workspace/import-session-button";
+import { RecentClaudeSessions } from "@/components/claude-sessions";
 import { useImportSession } from "@/hooks/use-import-session";
 import {
   buildTerminalsQueryKey,
@@ -1726,7 +1727,14 @@ export function NewWorkspaceScreen({
         isCompact={isCompact}
         fullscreen={isComposerFullscreen}
         title={t("newWorkspace.title")}
-        formStack={formStack}
+        formStack={
+          <>
+            {isScreenFocused && !isComposerFullscreen && (
+              <RecentClaudeSessions serverId={selectedServerId} />
+            )}
+            {formStack}
+          </>
+        }
         onImportSession={importSession.open}
       >
         {composer}

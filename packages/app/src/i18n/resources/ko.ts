@@ -482,6 +482,14 @@ export const ko: TranslationResources = {
       completed: "컨텍스트가 압축되었습니다",
     },
   },
+  claudeSessions: {
+    recent: "최근 Claude Code 세션",
+    fork: "{{id}}에서 분기",
+    empty: "일치하는 세션 없음",
+    desktop: "Claude Desktop에서 계속",
+    terminal: "터미널에서 계속",
+    paseo: "Paseo에서 계속",
+  },
   importSession: {
     chooseHostTitle: "호스트에서 가져오기",
     title: "세션 가져오기",

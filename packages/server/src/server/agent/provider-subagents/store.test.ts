@@ -76,6 +76,57 @@ describe("ProviderSubagentStore", () => {
     expect(await subagents.list("parent-b")).toHaveLength(1);
   });
 
+  test("appends Claude child replies exactly once when SendMessage resumes an existing child", async () => {
+    const store = new ProviderSubagentStore(new AgentTimeline());
+    const turn = (id: string) =>
+      [
+        {
+          provider: "claude",
+          event: {
+            type: "timeline",
+            id: "child",
+            item: { type: "user_message", text: id, messageId: id },
+          },
+        },
+        {
+          provider: "claude",
+          event: {
+            type: "timeline",
+            id: "child",
+            item: { type: "assistant_message", text: "Reply " + id },
+          },
+        },
+      ] as const;
+    const start = [
+      {
+        provider: "claude",
+        event: { type: "upsert", id: "child", parentSubagentId: "nested", status: "running" },
+      },
+      ...turn("one"),
+    ] as const;
+    const resumed = [
+      ...start,
+      ...turn("two"),
+      { provider: "claude", event: { type: "upsert", id: "child", status: "completed" } },
+    ] as const;
+    await store.applyBatch("parent", [
+      start[0],
+      {
+        provider: "claude",
+        event: { type: "timeline", id: "child", item: { type: "user_message", text: "one" } },
+      },
+      start[2],
+    ]);
+    expect(await store.applyHistory("parent", [...start, ...turn("two")])).toEqual([]);
+    expect(await store.applyHistory("parent", resumed)).toHaveLength(3);
+    expect(await store.applyHistory("parent", resumed)).toEqual([]);
+    expect((await store.fetchTimeline("parent", "child")).rows).toHaveLength(4);
+    expect(await store.get("parent", "child")).toMatchObject({
+      status: "completed",
+      parentSubagentId: "nested",
+    });
+  });
+
   test("limits oversized provider child tool output before storage", async () => {
     const subagents = new ProviderSubagentStore(new AgentTimeline());
     const output = "x".repeat(70 * 1024);

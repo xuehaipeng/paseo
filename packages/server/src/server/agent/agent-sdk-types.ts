@@ -640,6 +640,7 @@ export interface AgentSlashCommand {
 }
 
 export interface ListImportableSessionsOptions {
+  sharedClaude?: boolean;
   /** Aborts provider work when the caller stops waiting for a listing. */
   signal?: AbortSignal;
   providerOptions?: ProviderOptions;
@@ -659,6 +660,8 @@ export interface ListImportableSessionsOptions {
 }
 
 export interface ImportableProviderSession {
+  environmentName?: string;
+  forkedFrom?: string;
   providerHandleId: string;
   cwd: string;
   title: string | null;
@@ -668,6 +671,7 @@ export interface ImportableProviderSession {
 }
 
 export interface ImportProviderSessionInput {
+  sharedClaude?: boolean;
   providerHandleId: string;
   cwd: string;
 }
@@ -854,6 +858,7 @@ export interface ProviderUsageEnvironment {
 }
 
 export interface AgentSession {
+  claudeRuntime?(): { pid?: number; tail?: string; childRevision?: string };
   /** Persist the session's current handle immediately after an interactive resume. */
   readonly persistenceUpdatedOnResume?: boolean;
   usageSession?(): AgentUsageSession | null;
@@ -1028,6 +1033,8 @@ export type AgentClientAvailability =
   | { status: "error"; message: string };
 
 export interface AgentClient {
+  validateClaudeSelection?(id: string, cwd: string): Promise<{ scope: string }>;
+  readonly claudeSharing?: import("./providers/claude/shared-sessions.js").ClaudeSessionSharing;
   resolveUsageLaunch?(): Promise<
     import("@getpaseo/plugin/server/provider").ProviderLaunch | undefined
   >;

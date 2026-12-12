@@ -265,6 +265,7 @@ const perfNow: () => number =
 const PROJECT_GITHUB_CLONE_TIMEOUT_MS = 5 * 60 * 1000;
 
 interface ImportAgentInputBase {
+  sharedClaude?: boolean;
   cwd?: string;
   workspaceId?: string;
   /** Import into a fresh workspace for `cwd` instead of the workspace already open there. */
@@ -3451,6 +3452,7 @@ export class DaemonClientCore {
     const resolvedRequestId = this.createRequestId(options?.requestId);
     const message = this.codec.parseInbound({
       type: "fetch_recent_provider_sessions_request",
+      ...(options?.sharedClaude ? { sharedClaude: true } : {}),
       requestId: resolvedRequestId,
       ...(options?.cwd ? { cwd: options.cwd } : {}),
       ...(options?.providers ? { providers: options.providers } : {}),
@@ -4497,6 +4499,7 @@ export class DaemonClientCore {
     const requestId = this.createRequestId();
     const message = this.codec.parseInbound({
       type: "import_agent_request",
+      ...(input.sharedClaude ? { sharedClaude: true } : {}),
       requestId,
       ...("providerId" in input
         ? { providerId: input.providerId, providerHandleId: input.providerHandleId }
@@ -4700,6 +4703,19 @@ export class DaemonClientCore {
       });
     if (payload.error) throw new Error(payload.error);
     return payload.items;
+  }
+
+  async transferClaudeSession(
+    agentId: string,
+    sessionId: string,
+    target: "sync" | "desktop" | "terminal" | "paseo",
+  ) {
+    if (!this.lastServerInfoMessage?.features?.claudeSessionSharing)
+      throw new Error("Update the host to continue Claude Code sessions.");
+    return this.sendNamespacedCorrelatedSessionRequest<"agent.claude_session.transfer.response">({
+      timeout: 60_000,
+      message: { type: "agent.claude_session.transfer.request", agentId, sessionId, target },
+    });
   }
 
   async stopAgentBackgroundWork(

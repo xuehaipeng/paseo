@@ -10,6 +10,7 @@ import type {
 } from "@getpaseo/client/internal/daemon-client";
 import type { ProviderSnapshotEntry } from "@getpaseo/protocol/agent-types";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { RecentClaudeSessions, ClaudeSessionActions } from "@/components/claude-sessions";
 import { ImportSessionSheet } from "@/components/import-session-sheet";
 
 const { theme } = vi.hoisted(() => ({
@@ -206,7 +207,18 @@ vi.mock("@/runtime/host-features", () => ({
     mockHostFeatures.current[feature] === true,
 }));
 
+const sharedClient = vi.hoisted(() => ({
+  fetchRecentProviderSessions: vi.fn(),
+  transferClaudeSession: vi.fn(),
+  importAgent: vi.fn(),
+}));
+vi.mock("@/hooks/use-import-session", () => ({ useNavigateToImportedAgent: () => vi.fn() }));
+vi.mock("@/hooks/use-app-visible", () => ({ useAppVisible: () => true }));
+vi.mock("@/stores/session-store", () => ({ useSessionStore: () => "native" }));
+vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn() }));
 vi.mock("@/runtime/host-runtime", () => ({
+  useHostRuntimeClient: () => sharedClient,
+  useHostRuntimeIsConnected: () => true,
   useHosts: () => [{ serverId: "server-1", label: "workbench" }],
 }));
 
@@ -362,6 +374,84 @@ describe("ImportSessionSheet", () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it("offers a deliberate return after Desktop launch fails without reclaiming on sync", async () => {
+    const cache = new QueryClient();
+    applyHostMocks();
+    mockHostFeatures.current.claudeSessionSharing = true;
+    let released = false;
+    sharedClient.transferClaudeSession.mockImplementation(
+      async (_agentId: string, _nativeId: string, target: string) => {
+        if (target === "desktop") released = true;
+        if (target === "paseo") released = false;
+        return { released, error: target === "desktop" ? "Desktop unavailable" : null };
+      },
+    );
+    render(
+      <QueryClientProvider client={cache}>
+        <ClaudeSessionActions serverId="host" agentId="agent" focused fullscreen={false} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Claude Code …"));
+    fireEvent.click(await screen.findByText("Continue in Claude Desktop"));
+    await screen.findByText("Desktop unavailable");
+    expect(released).toBe(true);
+    expect(sharedClient.transferClaudeSession).not.toHaveBeenCalledWith("agent", "native", "paseo");
+    fireEvent.click(await screen.findByText("Continue in Paseo"));
+    await waitFor(() =>
+      expect(sharedClient.transferClaudeSession).toHaveBeenCalledWith("agent", "native", "paseo"),
+    );
+    await screen.findByText("Claude Code …");
+    expect(released).toBe(false);
+    cache.clear();
+  });
+
+  it("automatically lists Claude sessions on supported hosts and opens only the selected native ID", async () => {
+    const cache = new QueryClient();
+    const onCreated = vi.fn();
+    const node = (
+      <QueryClientProvider client={cache}>
+        <RecentClaudeSessions
+          serverId="host"
+          cwd="/repo/paseo"
+          workspaceId="workspace"
+          onCreated={onCreated}
+        />
+      </QueryClientProvider>
+    );
+    applyHostMocks();
+    const old = render(node);
+    expect(sharedClient.fetchRecentProviderSessions).not.toHaveBeenCalled();
+    old.unmount();
+    mockHostFeatures.current.claudeSessionSharing = true;
+    sharedClient.fetchRecentProviderSessions.mockResolvedValue({
+      entries: [
+        createProviderSessionEntry({
+          providerId: "claude",
+          providerHandleId: "native",
+          title: "Review fork",
+          environmentName: "Design",
+        }),
+      ],
+    });
+    sharedClient.importAgent.mockResolvedValue(createImportedAgentSnapshot("agent"));
+    render(node);
+    await screen.findByText("Review fork");
+    expect(sharedClient.fetchRecentProviderSessions).toHaveBeenCalledWith(
+      expect.objectContaining({ sharedClaude: true, cwd: "/repo/paseo", providers: ["claude"] }),
+    );
+    expect(sharedClient.importAgent).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByText("Review fork"));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+    expect(sharedClient.importAgent).toHaveBeenCalledWith({
+      providerId: "claude",
+      providerHandleId: "native",
+      cwd: "/repo/paseo",
+      workspaceId: "workspace",
+      sharedClaude: true,
+    });
+    cache.clear();
   });
 
   it("shows an update-host message when the daemon does not support provider snapshots", async () => {

@@ -270,7 +270,10 @@ export class AgentTimeline {
       const head = await this.requireHead(scope);
       if (head.rewind) return { kind: "rewind_open" };
       if (head.providerSwitch) return { kind: "provider_switch_open" };
+      if (scope.subagentId && (await this.backendFor(scope).child(scope))?.retired)
+        return { kind: "unchanged" };
       const plan = planProviderHistory({
+        claudeChild: Boolean(scope.subagentId && entries[0]?.provider === "claude"),
         rows: await this.backendFor(scope).readRows(scope),
         prompts: await this.prompts(scope),
         provider: entries.map(providerHistoryEntry),

@@ -22,6 +22,20 @@ If `claude` is outside your daemon PATH, use a [command override](/docs/custom-p
 
 If your Claude login expires, sign in again in the Claude Code CLI and start a new session in Paseo. Running sessions keep the authentication they started with, so signing in again does not update an active session.
 
+## Continue a local conversation
+
+In **New workspace**, choose a recent Claude Code conversation or search for one. A new agent tab in an existing workspace shows sessions for that directory. Choose the host where you ran Claude Code. A paired phone uses the same host and needs write access to continue a conversation.
+
+Finish the turn and close the session in Claude Code before sending from Paseo. An idle Claude window can still hold an older copy of the conversation. If Paseo reports an open writer or an incomplete reply, finish the work in Claude and try again.
+
+Open **Claude Code …** above the composer to switch apps. Finish pending approvals, messages and child tasks first.
+
+- **Continue in Claude Desktop** asks the host to open the session in Claude Desktop’s Code tab.
+- **Continue in terminal** copies a resume command. Run it in the original directory on the host.
+- **Continue in Paseo** checks for new turns and returns control to Paseo. Use this if Desktop could not open. The handoff survives a daemon restart.
+
+Paseo reads the host’s Claude metadata. It leaves Claude’s settings and saved environments alone. Use the same account, organization and local worktree. A missing directory, mismatched environment or changed conversation branch can prevent continuation. Desktop-only tools and live teammate processes may be unavailable in the CLI. Cloud sessions and sessions on another machine need a daemon where the transcript lives.
+
 ## Does Claude Code cost extra in Paseo?
 
 No. Claude Code usage in Paseo counts against your normal Claude plan limits. It does not require a separate pool of Agent SDK credits.

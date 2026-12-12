@@ -111,6 +111,41 @@ async function* locatedRecords(
   }
 }
 
+// A stale Claude process can append a sibling of an already completed turn.
+// Claude resumes the last branch. Keep unlinked legacy records and compacted
+// prefixes, dropping only records we can prove belong to an abandoned branch.
+class ConversationBranch {
+  private readonly nodes = new Map<string, { index: number; parent: string | null }>();
+  private leaf: string | null = null;
+  private readonly messageIndices = new Set<number>();
+
+  observe(entry: TranscriptEntry, index: number) {
+    if (typeof entry.uuid !== "string" || !("parentUuid" in entry)) return;
+    const parent = typeof entry.parentUuid === "string" ? entry.parentUuid : null;
+    this.nodes.set(entry.uuid, { index, parent });
+    if (entry.type === "user" || entry.type === "assistant") {
+      this.leaf = entry.uuid;
+      this.messageIndices.add(index);
+    }
+  }
+
+  select(locations: RecordLocation[]) {
+    const active = new Set<number>();
+    let first = locations.length;
+    let current = this.leaf;
+    while (current) {
+      const node = this.nodes.get(current);
+      if (!node || active.has(node.index)) break;
+      active.add(node.index);
+      first = node.index;
+      current = node.parent;
+    }
+    return locations.filter(
+      (_, index) => index <= first || !this.messageIndices.has(index) || active.has(index),
+    );
+  }
+}
+
 /** Indexed sources parse only their own records using descriptors owned by this replay. */
 function indexedRecords(
   locations: readonly RecordLocation[],
@@ -282,6 +317,7 @@ async function indexHistory(
     }
   }
   const parentLocations: RecordLocation[] = [];
+  const branch = new ConversationBranch();
   const locationsByAgentId = new Map<string, RecordLocation[]>();
   async function scan(
     file: string,
@@ -293,7 +329,10 @@ async function indexHistory(
   }
   for (const file of sidechainFiles) {
     await scan(file, (entry, location) => {
-      if (file === historyPath && entry.isSidechain !== true) parentLocations.push(location);
+      if (file === historyPath && entry.isSidechain !== true) {
+        branch.observe(entry, parentLocations.length);
+        parentLocations.push(location);
+      }
       if (entry.isSidechain !== true || typeof entry.agentId !== "string") return;
       const locations = locationsByAgentId.get(entry.agentId) ?? [];
       locations.push(location);
@@ -316,7 +355,7 @@ async function indexHistory(
     workflowEntriesByRunId.set(runId, indexedRecords(locations, descriptors));
   }
   return {
-    parentEntries: indexedRecords(parentLocations, descriptors),
+    parentEntries: indexedRecords(branch.select(parentLocations), descriptors),
     subagents: [...locationsByAgentId].map(([agentId, locations]) => ({
       agentId,
       meta: metaByAgentId.get(agentId) ?? null,

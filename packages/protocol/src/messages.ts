@@ -1138,6 +1138,8 @@ export type AgentListItemPayload = z.infer<typeof AgentListItemPayloadSchema>;
 export type AgentStreamEventPayload = z.infer<typeof AgentStreamEventPayloadSchema>;
 
 export const RecentProviderSessionDescriptorPayloadSchema = z.object({
+  environmentName: z.string().optional(),
+  forkedFrom: z.string().optional(),
   providerId: z.string(),
   providerLabel: z.string(),
   providerHandleId: z.string(),
@@ -1700,6 +1702,7 @@ export const FetchAgentHistoryRequestMessageSchema = z.object({
 
 export const FetchRecentProviderSessionsRequestMessageSchema = z.object({
   type: z.literal("fetch_recent_provider_sessions_request"),
+  sharedClaude: z.boolean().optional(),
   requestId: z.string(),
   cwd: z.string().optional(),
   providers: z.array(z.string()).optional(),
@@ -2253,6 +2256,7 @@ export const ResumeAgentRequestMessageSchema = z.object({
 
 export const ImportAgentRequestMessageSchema = z.object({
   type: z.literal("import_agent_request"),
+  sharedClaude: z.boolean().optional(),
   provider: AgentProviderSchema.optional(),
   providerId: z.string().optional(),
   sessionId: z.string().optional(),
@@ -2345,6 +2349,14 @@ export const AgentBackgroundWorkListRequestMessageSchema = z.object({
   type: z.literal("agent.background_work.list.request"),
   agentId: z.string(),
   requestId: z.string(),
+});
+
+export const ClaudeSessionTransferRequestMessageSchema = z.object({
+  type: z.literal("agent.claude_session.transfer.request"),
+  requestId: z.string(),
+  agentId: z.string(),
+  sessionId: z.string(),
+  target: z.enum(["sync", "desktop", "terminal", "paseo"]),
 });
 
 export const AgentBackgroundWorkStopRequestMessageSchema = z.object({
@@ -4064,6 +4076,7 @@ export const SessionInboundMessageSchema = z.discriminatedUnion("type", [
   AgentTimelineListPromptsRequestMessageSchema,
   ProviderSubagentListRequestMessageSchema,
   AgentBackgroundWorkListRequestMessageSchema,
+  ClaudeSessionTransferRequestMessageSchema,
   AgentBackgroundWorkStopRequestMessageSchema,
   AgentQueueSyncRequestMessageSchema,
   AgentQueueWithdrawRequestMessageSchema,
@@ -4403,6 +4416,7 @@ export const ServerInfoStatusPayloadSchema = z
         workspaceLabels: z.boolean().optional(),
         // COMPAT(archivedAgentsFilter): added in v0.21.0, remove gate after 2027-06-08.
         archivedAgentsFilter: z.boolean().optional(),
+        claudeSessionSharing: z.boolean().optional(),
         terminalCollection: z.boolean().optional(),
         // COMPAT(workspaceBaseBranch): added after v0.11.2, remove gate after 2027-10-14.
         workspaceBaseBranch: z.boolean().optional(),
@@ -5784,6 +5798,16 @@ export const AgentBackgroundWorkListResponseMessageSchema = z.object({
     requestId: z.string(),
     agentId: z.string(),
     items: z.array(AgentBackgroundWorkItemSchema),
+    error: z.string().nullable(),
+  }),
+});
+
+export const ClaudeSessionTransferResponseMessageSchema = z.object({
+  type: z.literal("agent.claude_session.transfer.response"),
+  payload: z.object({
+    requestId: z.string(),
+    agentId: z.string(),
+    released: z.boolean(),
     error: z.string().nullable(),
   }),
 });
@@ -8514,6 +8538,7 @@ export const SessionOutboundMessageSchema = z.discriminatedUnion("type", [
   ProviderSubagentTimelineResponseMessageSchema,
   ProviderSubagentUpdateMessageSchema,
   AgentBackgroundWorkListResponseMessageSchema,
+  ClaudeSessionTransferResponseMessageSchema,
   AgentBackgroundWorkStopResponseMessageSchema,
   AgentBackgroundWorkUpdateMessageSchema,
   AgentQueueSyncResponseMessageSchema,
